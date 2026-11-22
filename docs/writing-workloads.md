@@ -126,8 +126,8 @@ rows still record.
 
 ## 6. Run the new cell before writing anything
 
-Run the new cell on each backend that registers it or falls back to it (`vllm_sync` uses the
-`vllm_async` cell), on gpt2 or the smallest registered model of its family, against
+Run the new cell on each backend that registers it or falls back to it (`vllm_sync` and
+`vllm_serve` use the `vllm_async` cell), on gpt2 or the smallest registered model of its family, against
 `nnsight-hf/default`, before any sentence about what it shows, through `scripts/bench.py run`. On a mismatch, repeat steps 1 to 3 before writing it up. For
 cross-system rows, a second system on the same engine locates the difference: bitwise-identical
 outputs mean the gap belongs to the engine, not to either interpretability layer.

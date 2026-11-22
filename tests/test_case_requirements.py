@@ -121,7 +121,7 @@ class BackendSpy(Backend):
 
 @pytest.mark.parametrize("backend_module, cls", [
     ("isb.backends.hf", "HFBackend"), ("isb.backends.vllm_async", "VLLMAsyncBackend"),
-    ("isb.backends.vllm_sync", "VLLMSyncBackend")])
+    ("isb.backends.vllm_sync", "VLLMSyncBackend"), ("isb.backends.vllm_serve", "VLLMServeBackend")])
 @pytest.mark.parametrize("primitive", ["run", "patch", "generate", "generate_patch", "attribute"])
 def test_primitives_refuse_a_bare_unit_and_unequal_sides_before_touching_the_engine(
         backend_module, cls, primitive):

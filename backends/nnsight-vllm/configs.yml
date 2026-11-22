@@ -47,3 +47,9 @@ configs:
   0-8-2/opt/taps: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto}}
   0-8-2/opt/taps/tp2: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 2}, gpus: 2}
   0-8-2/opt/taps/tp4: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
+  # A client of a separately started nnsight-serve at ISB_SERVE_URL (ISB_SERVE_API_KEY when it takes
+  # one). It reserves no GPU and runs as a host process (`--launcher process`) in an environment
+  # with the image's nnsight and vLLM. Its options record how the server was started:
+  #   nnsight-serve <repo> --api-key <key> --dtype bfloat16 --gpu-memory-utilization 0.85
+  #       --enable-prefix-caching False
+  0-8-2/serve: {image: 0-8-2, options: {<<: *base, mode: serve}, gpus: 0}

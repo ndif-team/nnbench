@@ -5,9 +5,9 @@ recorded at run start:
 
   engine      what executes the model: transformers | vllm, its drive mode, its params
               (dtype, tp/pp, max_model_len, prefix caching, ...)
-  deployment  where that engine runs: local | ndif, a hosting layer with its own code
-              identity (host, the deployment's commit, its env); NDIF is a deployment, not an
-              engine: transformers or vllm runs inside it
+  deployment  where that engine runs: local | serve | ndif, a hosting layer with its own code
+              identity (host, the deployment's commit, its env); a separately started
+              nnsight-serve and NDIF are deployments: transformers or vllm runs inside them
   client      the interpreter driving the run (conda env -> library versions -> nnsight checkout)
   host        the hardware and system it ran on (GPU model/count/VRAM, driver, CUDA, CPU, RAM)
 
@@ -40,8 +40,8 @@ class EngineConfig:
 
 @dataclass(frozen=True)
 class DeploymentConfig:
-    kind: str = "local"          # "local" | "ndif"
-    host: str | None = None      # ndif endpoint
+    kind: str = "local"          # "local" | "serve" | "ndif"
+    host: str | None = None      # the endpoint of a serve or ndif deployment
     api_key_env: str | None = None   # NAME of the env var holding the key; never the key itself
     commit: str | None = None    # the deployment's own code identity (recorded; e.g. ndif commit)
     env: str | None = None       # the deployment's environment descriptor (conda env / image tag)

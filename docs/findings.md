@@ -1460,3 +1460,70 @@ Classification: a translation gap for nnsight to close. `.save()` on vLLM keeps 
 engine's logits tensor, and the engine mutates that tensor after the read whenever no dtype conversion
 has copied it. Until then a user who saves `model.logits` in fp32 while a request sets `min_tokens` has
 to `.clone()` it. Not run: nnsight 0.8.1 on vLLM 0.27.1 in fp32.
+
+## nnsight-serve 0.8.2 returns multi-invoke saves differently from the in-process engine (2026-11-16)
+
+Setup on hakone: nnsight 0.8.2 (`b0f3b648`) on vLLM 0.27.1 in one conda environment, no container, with
+`VLLM_USE_FLASHINFER_SAMPLER=0` (the host has no CUDA 12.9 `nvcc` for flashinfer's sampler build; every
+request here is greedy). The server is `nnsight-serve openai-community/gpt2 --api-key <key> --dtype
+bfloat16 --gpu-memory-utilization 0.85 --enable-prefix-caching False` on one A100-SXM4-80GB, bound to
+127.0.0.1. The client is a process of the same environment with `CUDA_VISIBLE_DEVICES=""` that builds the
+meta model `VLLM("openai-community/gpt2")`. The same four traces (greedy, one token; prompts "The Eiffel
+Tower is in the city of" and "Madison Square Garden is located in") ran from that client with `serve=url`
+and, as the control, in-process on a dispatched `VLLM(..., mode="sync")`. Each cell is the decoded top-1
+token of the saved logits:
+
+| trace form | in-process sync engine | served |
+|---|---|---|
+| one prompt given to `trace`, `logits = model.logits.save()` | `' Paris'` | `' Paris'` |
+| two invokes, `a` and `b` saved inside them | `' Paris'`, `' the'` | `' Paris'`, `' the'` |
+| `rows = [None] * 2; rows = rows.save()` above two invokes, `rows[i] = model.logits` inside | `' Paris'`, `' the'` | `ValueError: save() was called outside a trace` |
+| one name saved inside a loop of two invokes | a list: `' Paris'`, `' the'` | one value: `' the'` |
+
+nnsight's vLLM documentation ("Continuous batching (multiple invokes)", `docs/models/vllm.md`) documents
+both of the last two forms: a name saved in every invoke "comes back as a list, one entry per invoke in
+order", and a container saved above the invokes merges its pre-sized slots back. The serving
+documentation (`docs/models/vllm-serving.md`) says a served trace's saved values are pushed back "so
+reading a `.save()`d variable after the block works exactly as locally".
+
+Mechanism. The server's handler rebuilds the trace and calls `tracer.prepare(...)` itself
+(`src/nnsight/modeling/vllm/serve/server.py:178`), which runs the trace body's top level to collect its
+invokes. `save()` raises unless the calling thread's trace depth is above zero
+(`src/nnsight/tracing/tracer.py:296`), and only `Tracer.__exit__` raises the depth (`inc()`, line 305), so
+on the server a save at the top level of a multi-invoke trace raises. The handler then merges the
+invokes' saves with `all_saves.update(saves)` (`server.py:241`), which keeps the later invoke's value for
+a shared name. The in-process engine assembles the same per-request saves in `VLLM._collect`
+(`src/nnsight/modeling/vllm/vllm.py:987`): a name several invokes saved becomes a list, and a container
+saved above the invokes merges slot-wise (`merge_shared_saves`, line 1028).
+
+The client needs a GPU the NVIDIA driver library can see, although it loads nothing on one. vLLM 0.27.1
+selects its CUDA platform only when `pynvml.nvmlDeviceGetCount() > 0` (`vllm/platforms/__init__.py`), and
+nnsight's meta model builds a `VllmConfig()` (`VLLM._init_distributed`), which raises `RuntimeError: Failed
+to infer device type` on an unspecified platform. That error was observed on 2026-11-16 in a container
+of the same releases without the driver libraries. With the driver present and `CUDA_VISIBLE_DEVICES=""`
+the meta model builds and the client sees no CUDA device. nnsight's GPU-less client test
+(`tests/vllm/test_serve.py`, `TestGpulessClient`) mocks `torch.cuda` on a host whose driver is present.
+
+nnsight 0.8.2 with anyio 4.16.0: the server starts and `GET /health` returns 500 with `TypeError:
+Attribute 'save' is missing its type annotation`. nnsight imports anyio before it adds `.save` to every
+object (`src/nnsight/__init__.py`), but anyio 4.16 imports its submodules lazily
+(`anyio/_lazyimport.py`), so `anyio.abc._sockets` is first imported after the mount and its
+`TypedAttributeSet` check sees `save`. With anyio 4.11.0, which has no lazy import, the server answers.
+
+In the harness, `nnsight-vllm/0-8-2/serve` ran the 16 small workloads on gpt2 against this server as a
+host process (`--launcher process`), with the in-process `nnsight-vllm/0-8-2` in the same environment as
+the equivalence reference (run `serve-client/process/20261117T055601Z-12242967`, from the change that
+adds the config, on `42c2f25`). All 115 served rows are `ERROR`. 107 of them raise the save error at the
+slot list that `run`, `patch`, `generate`, `generate_patch`, `train_patch` and `vjp_batch` save above
+their invokes (`isb/backends/vllm_sync.py`); the in-process config runs the same traces (106 rows `RAN`,
+9 `ERROR` as on main). The two attribution rows, whose traces take their input directly, reach the
+engine and stop at vLLM's gradient refusal, as they do in-process. The six jacobian_lens rows fail
+earlier, while the server deserializes the request, with `ModuleNotFoundError: No module named 'isb'`:
+the trace calls `_jlens_proxy`, which refers to `orthogonal`, a `functools.lru_cache` function
+(`isb/methodologies/jacobian_lens.py`). cloudpickle pickles such a function by reference although
+`nnsight.register("isb")` registers the package by value, and the server process does not import `isb`.
+That failure belongs to the cell.
+
+Classification: a translation gap for nnsight to close. A user moving a multi-invoke trace onto
+nnsight-serve has to rewrite how it collects per-invoke values (a distinct name per invoke, or one trace
+per prompt), and the documented loop form returns only the last invoke's value without an error.

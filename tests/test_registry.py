@@ -65,6 +65,7 @@ def test_foreign_vllm_interface_never_inherits_nnsight_cells():
     CELLS[key] = nnsight_cell = lambda be, model, prompts: "nnsight"  # noqa: E731
     try:
         assert get_cell("residual_probe", "decoder_stack", "vllm_sync") is nnsight_cell
+        assert get_cell("residual_probe", "decoder_stack", "vllm_serve") is nnsight_cell
         assert get_cell("residual_probe", "decoder_stack", "vllm_foreign_plugin") is None
     finally:
         del CELLS[key]

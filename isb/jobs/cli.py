@@ -15,7 +15,7 @@ from isb.suites import cases
 from .contract import prepare, write_json
 from .schema import PLAN_VERSION
 from . import apptainer
-from .local import (LAUNCHERS, ROOT, canonical, compose_file, config, configuration, default_launcher,
+from .local import (LAUNCHERS, ROOT, canonical, check_launcher, compose_file, config, configuration, default_launcher,
                     discover, environment, run_job)
 
 
@@ -76,7 +76,7 @@ def parser():
     build = commands.add_parser("build")
     build.add_argument("backends", nargs="+")
     build.add_argument("--launcher", choices=LAUNCHERS, default=None,
-                       help="docker or apptainer (default: ISB_LAUNCHER, else docker)")
+                       help="docker, apptainer or process (default: ISB_LAUNCHER, else docker)")
     run = commands.add_parser("run", description="Run a suite (isb/suites.py), or workloads x models. "
                               "With --suite, other options override the suite's settings and "
                               "--workload/--model keep only those of its cases.")
@@ -113,7 +113,7 @@ def parser():
     run.add_argument("--timeout", type=_positive, help="seconds per backend job (default 1800)")
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--launcher", choices=LAUNCHERS, default=None,
-                     help="docker or apptainer (default: ISB_LAUNCHER, else docker)")
+                     help="docker, apptainer or process (default: ISB_LAUNCHER, else docker)")
     run.add_argument("--out", type=Path, default=Path("runs"), help="parent of a new unique run directory")
     run.add_argument("--strict", action="store_true", help="nonzero exit for failed execution/output checks; numerical uncertainty is nonblocking")
     run.add_argument("--check", action="store_true",
@@ -153,9 +153,10 @@ def _run(args):
     launcher = args.launcher or default_launcher()
     for name in args.backends:
         env = environment(name, args.out, args.out, args.gpu)
+        check_launcher(name, launcher)
         if launcher == "apptainer":
             apptainer.load_service(compose_file(name), env)
-        else:
+        elif launcher == "docker":
             configuration(name, env=env)
     # Check scorer availability before spending GPU time, without importing it into the launcher.
     subprocess.run([sys.executable, "-c", "import torch"], check=True)
@@ -222,6 +223,9 @@ def main(argv=None):
             # sharing an image build it once.
             images = {(c.system, c.image): c for c in (config(name) for name in args.backends)}
             launcher = args.launcher or default_launcher()
+            if launcher == "process":
+                raise ValueError("the process launcher runs jobs in an existing Python "
+                                 "environment (ISB_PYTHON); it builds no image")
             for chosen in images.values():
                 if launcher == "apptainer":
                     print(f"[build] {chosen.tag} -> {apptainer.build(chosen, ROOT)}", flush=True)

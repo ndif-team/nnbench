@@ -664,6 +664,7 @@ _BACKEND_SETUPS = {
     "hf": "nnsight on vanilla transformers, eager, in-process",
     "vllm_async": "nnsight on the vLLM async engine, in-process",
     "vllm_sync": "nnsight on the vLLM sync engine, in-process",
+    "vllm_serve": "nnsight traces sent to a separately started nnsight-serve, over HTTP",
 }
 
 

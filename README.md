@@ -61,7 +61,7 @@ prints every config.
 
 | System | Pinned release | vLLM | Main configs |
 |---|---|---|---|
-| nnsight on vLLM | 0.8.1 in the `0-8-1` configs and 0.8.2 in `0-8-2` (the same config set); 0.7.0 in `0-7` | 0.27.1; 0.15.1 | `nnsight-vllm/0-8-1` (the sync engine, nnsight's documented `LLM` path), `0-8-1/async` (`AsyncLLM`), `0-8-1/opt` (installed edits), `0-8-1/opt/taps` (CUDA-graph taps) |
+| nnsight on vLLM | 0.8.1 in the `0-8-1` configs and 0.8.2 in `0-8-2` (the same config set); 0.7.0 in `0-7` | 0.27.1; 0.15.1 | `nnsight-vllm/0-8-1` (the sync engine, nnsight's documented `LLM` path), `0-8-1/async` (`AsyncLLM`), `0-8-1/opt` (installed edits), `0-8-1/opt/taps` (CUDA-graph taps); `0-8-2/serve` (a GPU-less client of a separately started nnsight-serve) |
 | nnsight on HF transformers | 0.8.2 (`0-8-2`), 0.8.1 and 0.7.0, on transformers 5.12.1 (5.19.0 in `tp2`, `tp4`) | | `nnsight-hf/0-8-1` (bf16, SDPA attention); `0-8-1/gpu2`, `0-8-1/gpu4` (layers placed across GPUs, `device_map=auto`); `0-8-1/tp2`, `0-8-1/tp4` (transformers tensor parallelism) |
 | vLLM-Lens | 1.2.1; 1.3.0 in the `1-3-0` configs (the same config set) | 0.19.1; 0.30.0 | `vllm-lens/default`, `vllm-lens/opt`, `vllm-lens/async` |
 | interp-engine | 1.12.0; 1.14.3 in the `1-14-3` configs (the same config set) | 0.28.0 | `interp-engine-vllm/default` (hooked), `interp-engine-vllm/static` (`vllm-static`) |
@@ -197,6 +197,32 @@ stages (`fair`, `optimal`, `vllm-hook`, `micro`, ...) as batch jobs. Their `#SBA
 (account, partition, node exclusions) and the storage paths in their bodies are those of one Delta
 allocation; set them for yours. [`docs/delta-handoff.md`](docs/delta-handoff.md) records a first
 run on Delta step by step (2026-09-30).
+
+### A separately started nnsight-serve
+
+`nnsight-vllm/0-8-2/serve` sends nnsight's traces to an nnsight-serve started outside the benchmark,
+the way an nnsight client does (`model.trace(..., serve=url)`). The server is whatever its operator
+started; the job is a client that reserves no GPU and runs as a host process (`--launcher process`)
+in the Python environment `ISB_PYTHON` names, which must hold the server's nnsight release and its
+vLLM (the client builds its model tree with vLLM, which needs an NVIDIA GPU visible to the driver
+library). The timing is the client's, from building a trace to its saves being usable, transfer
+included. Start the server with the engine settings the config records (the comment above it in
+`backends/nnsight-vllm/configs.yml`), then point the run at it:
+
+```bash
+nnsight-serve openai-community/gpt2 --port 6677 --api-key "$KEY" \
+  --dtype bfloat16 --gpu-memory-utilization 0.85 --enable-prefix-caching False
+ISB_PYTHON=/path/to/env/bin/python ISB_SERVE_URL=http://127.0.0.1:6677 ISB_SERVE_API_KEY="$KEY" \
+  python scripts/bench.py run --launcher process --workload steering --model gpt2 \
+  --backends nnsight-vllm/0-8-2 nnsight-vllm/0-8-2/serve --reference nnsight-vllm/0-8-2 --gpu 1
+```
+
+The process launcher runs every backend of the run in that one environment, the in-process
+reference included, so no image pins the libraries: each job's provenance records the versions it
+imported. The server runs code its clients send, so keep it on the loopback address (its default)
+and give it an API key on a shared host. With nnsight 0.8.2 the server refuses the traces of every
+primitive that collects one value per invoke, and the rows that use them record that error
+([`docs/findings.md`](docs/findings.md), 2026-11-16).
 
 ### Other tools
 

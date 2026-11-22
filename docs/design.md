@@ -1234,8 +1234,9 @@ The job worker runs these execution routines; the launcher and the scorer follow
 A result's identity is (spec × data × run config), each axis independent:
 
 - **RunConfig** (`isb/runs.py`): engine (transformers|vllm, mode, params — the §6 config axes,
-  incl. serving features like prefix caching) × deployment (local | ndif, each with its own
-  host/commit/env; NDIF is a deployment, not an engine, and transformers or vllm runs inside it)
+  incl. serving features like prefix caching) × deployment (local | serve | ndif, each with its
+  own host/commit/env; a separately started nnsight-serve and NDIF are deployments, not engines,
+  and transformers or vllm runs inside them)
   × client (interpreter -> env -> nnsight checkout). Backends are thin executors picked by
   (engine, mode, deployment); `vllm_pp` is gone as a concept (topology is engine params).
 - **Data** (`isb/data.py`): named, swappable sources (the six upstream lens-evals with their
@@ -1552,11 +1553,22 @@ and its `configs`, each naming its image, its engine `options`, and the `gpus` a
 reserves. The backend name is `<system>/<config>`, configs are named
 `<version>[/<mode>][/<flags>][/<tp>]` (`nnsight-vllm/0-8-1/opt/taps/tp4`), and a bare system name
 means `<system>/default`. A realization that needs different code is an option the system's
-`backend.py` dispatches on (`mode: sync | async | opt` for nnsight-vllm, sync being the default;
-`mode: opt` for vllm-lens and transformer-lens-vllm), never a directory, and every config is listed
-explicitly. `bench.py build` builds each distinct (system, image) once; `bench.py run` starts an
+`backend.py` dispatches on (`mode: sync | async | opt | serve` for nnsight-vllm, sync being the
+default; `mode: opt` for vllm-lens and transformer-lens-vllm), never a directory, and every config is
+listed explicitly. `bench.py build` builds each distinct (system, image) once; `bench.py run` starts an
 ephemeral container from the config's image with its options as `ISB_ENGINE_OPTIONS` and its GPUs
-reserved (`--gpu N` plus the next `gpus - 1` indices). Nothing is loaded from outside the system
+reserved (`--gpu N` plus the next `gpus - 1` indices). A config reserving no GPU (`gpus: 0`) is a
+client of a separately started server: `nnsight-vllm/0-8-2/serve` builds nnsight's meta `VLLM` and
+sends the sync form's traces to the nnsight-serve at `ISB_SERVE_URL` (`isb/backends/vllm_serve.py`,
+interface `vllm_serve`, which takes the `vllm_async` cells). The server is outside the benchmark, so
+no container describes it; the client runs as a host process under the `process` launcher
+(`ISB_LAUNCHER=process`: the job's entrypoint in the interpreter `ISB_PYTHON` names, with the job
+and output directories in its environment and no visible device), and the container launchers
+refuse it. The process launcher runs any config that way, so a served run and its in-process
+reference share one environment; with no image, the libraries each job imported are recorded in
+its provenance and the interpreter in `execution.json`. A served run records deployment `serve`
+with the endpoint as host and the options as given, which state how the server was started.
+Nothing is loaded from outside the system
 directory (`isb/jobs/layout.py`). The nnsight systems keep their 0.7+ cells in
 `isb/methodologies/` (the `hf` / `vllm_async` registrations shared with the tests).
 

@@ -404,3 +404,58 @@ def test_job_refuses_a_gpu_another_process_holds(tmp_path, fake_docker, monkeypa
     record = local.run_job("third-party/default", tmp_path / "job", experiment, tmp_path / "output", root=tmp_path)
     assert record["status"] == "failed" and "pid 4242 python" in record["error"]
     assert not any("run" in cmd for cmd in calls)            # never launched
+
+
+def client_system(repo):
+    system = repo / "backends" / "remote-client"
+    system.mkdir(parents=True)
+    (system / "compose.yml").write_text("services: {runner: {image: ${ISB_IMAGE}}}")
+    (system / "configs.yml").write_text("images: {base: {}}\n"
+                                        "configs: {default: {image: base, options: {k: 1}, gpus: 0}}\n")
+
+
+def test_process_launcher_runs_a_client_config_as_a_host_process(tmp_path, monkeypatch):
+    """A config reserving no GPU is a client of a separately started server: the process launcher
+    runs the job's entrypoint in ISB_PYTHON with no visible device, the job and output directories
+    in its environment, and no Docker call or GPU query."""
+    client_system(tmp_path)
+    experiment = contract.prepare(specimen(), tmp_path / "job")
+    monkeypatch.setenv("ISB_PYTHON", "/envs/client/bin/python")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"unexpected call: {args}")
+
+    monkeypatch.setattr(local, "gpu_state", refuse)
+    monkeypatch.setattr(local, "gpu_clocks", refuse)
+    launched = []
+
+    def fake_run(argv, env, log, timeout):
+        launched.append((argv, env))
+        completed(Path(env["ISB_OUTPUT_DIR"]), experiment, "remote-client/default")
+        return 0
+
+    monkeypatch.setattr(local.apptainer, "run", fake_run)
+    real_run = subprocess.run
+    monkeypatch.setattr(local.subprocess, "run", lambda argv, *a, **k: (
+        refuse(argv) if argv[0] == "docker" else real_run(argv, *a, **k)))
+    record = local.run_job("remote-client/default", tmp_path / "job", experiment, tmp_path / "output",
+                           root=tmp_path, launcher="process")
+    assert record["status"] == "completed" and record["python"] == "/envs/client/bin/python"
+    assert "gpus_before" not in record and "image_id" not in record
+    argv, env = launched[0]
+    assert argv == ["/envs/client/bin/python", "-m", "isb.jobs.entry"]
+    assert env["CUDA_VISIBLE_DEVICES"] == "" and env["PYTHONPATH"] == str(tmp_path)
+    assert env["ISB_BACKEND"] == "remote-client/default" and env["ISB_ENGINE_OPTIONS"] == '{"k":1}'
+    assert env["ISB_JOB_DIR"] == str((tmp_path / "job").resolve())
+
+
+@pytest.mark.parametrize("launcher", ["docker", "apptainer"])
+def test_container_launchers_refuse_a_config_reserving_no_gpu(tmp_path, monkeypatch, launcher):
+    client_system(tmp_path)
+    experiment = contract.prepare(specimen(), tmp_path / "job")
+    monkeypatch.setattr(local.subprocess, "run", lambda argv, *a, **k: subprocess.CompletedProcess(
+        argv, 0, "commit\n") if argv[0] == "git" else pytest.fail(f"launched {argv}"))
+    with pytest.raises(ValueError, match="--launcher process"):
+        local.run_job("remote-client/default", tmp_path / "job", experiment, tmp_path / "output",
+                      root=tmp_path, launcher=launcher)
+    assert not (tmp_path / "output").exists()

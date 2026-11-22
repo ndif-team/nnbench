@@ -6,6 +6,8 @@ auto_map repo) into either vLLM backend constructor, so both must accept the sam
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from isb.backends import VLLMAsyncBackend, VLLMSyncBackend  # noqa: E402
@@ -33,6 +35,59 @@ def test_engine_kwargs_built_only_from_set_config():
     assert VLLMAsyncBackend()._engine_kwargs() == {}                      # default GPT-2 spec: no overrides
     assert VLLMSyncBackend(dtype="float32")._engine_kwargs() == {"dtype": "float32"}
     assert VLLMSyncBackend(trust_remote_code=True)._engine_kwargs() == {"trust_remote_code": True}
+
+
+class _Refused(Exception):
+    pass
+
+
+class _RecordingModel:
+    """Records the keywords of each `model.trace` and refuses to run it."""
+
+    def __init__(self):
+        self.traces = []
+
+    def trace(self, *args, **kwargs):
+        self.traces.append(kwargs)
+        raise _Refused
+
+
+def test_served_traces_carry_the_endpoint_and_local_ones_do_not():
+    from isb.backends.vllm_serve import VLLMServeBackend
+
+    served = VLLMServeBackend("http://server:6677/", api_key="k")
+    for be, remote in ((VLLMSyncBackend(), {}),
+                       (served, {"serve": "http://server:6677", "api_key": "k"})):
+        model = _RecordingModel()
+        calls = [("run", (["a"], None), {}), ("patch", (["a"], ["b"], None, None), {}),
+                 ("generate", (["a"], None), {"new_tokens": 2}),
+                 ("generate_patch", (["a"], ["b"], None, None, None), {"new_tokens": 2})]
+        if be is served:
+            calls.append(("plain", (["a"],), {}))
+        for method, args, kwargs in calls:
+            with pytest.raises(_Refused):
+                getattr(be, method)(model, *args, **kwargs)
+        assert len(model.traces) == len(calls)
+        assert all({k: t[k] for k in ("serve", "api_key") if k in t} == remote for t in model.traces)
+
+
+def test_serve_mode_takes_its_endpoint_from_the_environment_and_records_no_key(monkeypatch):
+    from types import SimpleNamespace
+
+    from isb.jobs import entry
+
+    create_backend, _ = entry.load("nnsight-vllm/0-8-2/serve")
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", '{"mode": "serve", "dtype": "bfloat16"}')
+    monkeypatch.delenv("ISB_SERVE_URL", raising=False)
+    with pytest.raises(ValueError, match="ISB_SERVE_URL"):
+        create_backend(SimpleNamespace(vllm_kwargs={}))
+    monkeypatch.setenv("ISB_SERVE_URL", "http://server:6677")
+    monkeypatch.setenv("ISB_SERVE_API_KEY", "secret-key")
+    be, run = create_backend(SimpleNamespace(vllm_kwargs={}))
+    assert be.name == "vllm_serve" and be.remote["serve"] == "http://server:6677"
+    assert (run.deployment.kind, run.deployment.host, run.deployment.api_key_env) == (
+        "serve", "http://server:6677", "ISB_SERVE_API_KEY")
+    assert run.engine.params["dtype"] == "bfloat16" and "secret-key" not in repr(run)
 
 
 def test_async_teardown_drains_pending_handlers():

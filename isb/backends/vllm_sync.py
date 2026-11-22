@@ -3,7 +3,8 @@
 Several units are one trace with one `tracer.invoke(prompt)` per unit (one request each; the
 engine batches them); a container saved above the invokes gathers them by pre-sized slot. Saved
 values bind back into the trace frame, so this mirrors `hf.py`, differing in the per-invoke form,
-the sampling kwargs and vLLM's flat `[tokens, ...]` shapes.
+the sampling kwargs and vLLM's flat `[tokens, ...]` shapes. Every trace also takes `self.remote`,
+the keywords that send it to a server: none here, `serve=` on the served backend (vllm_serve.py).
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ class VLLMSyncBackend(VLLMBackend):
                          enable_prefix_caching=enable_prefix_caching)
         self.gpu_memory_utilization = gpu_memory_utilization
         self.tensor_parallel_size = tensor_parallel_size
+        self.remote = {}
 
     def load(self, repo: str):
         from nnsight.modeling.vllm import VLLM
@@ -48,7 +50,7 @@ class VLLMSyncBackend(VLLMBackend):
 
     def run(self, model, prompts, build, *, keep_dtype=False):
         prompts = self.many(prompts, "run")
-        with model.trace(**SAMPLING) as tracer:
+        with model.trace(**SAMPLING, **self.remote) as tracer:
             rows = [None] * len(prompts)
             rows = rows.save()                       # pre-sized slots: each invoke merges back its own
             for i, p in enumerate(prompts):
@@ -59,14 +61,14 @@ class VLLMSyncBackend(VLLMBackend):
     def patch(self, model, clean_prompts, corrupted_prompts, capture, patch, *, keep_dtype=False):
         clean_prompts, corrupted_prompts = self.paired(clean_prompts, corrupted_prompts, "patch")
         n = len(clean_prompts)
-        with model.trace(**SAMPLING) as tracer:     # trace 1: one invoke per clean prompt
+        with model.trace(**SAMPLING, **self.remote) as tracer:     # trace 1: one invoke per clean prompt
             clean = [None] * n
             clean = clean.save()
             for i, p in enumerate(clean_prompts):
                 with tracer.invoke(p):
                     clean[i] = capture()
         clean_acts = [c.detach().cpu() for c in clean]
-        with model.trace(**SAMPLING) as tracer:     # trace 2: inject each into its corrupted run
+        with model.trace(**SAMPLING, **self.remote) as tracer:     # trace 2: inject each into its corrupted run
             rows = [None] * n
             rows = rows.save()
             for i, p in enumerate(corrupted_prompts):
@@ -82,14 +84,14 @@ class VLLMSyncBackend(VLLMBackend):
 
         sources, bases = self.paired(source_prompts, base_prompts, "train_patch")
         n = len(sources)
-        with model.trace(**SAMPLING) as tracer:
+        with model.trace(**SAMPLING, **self.remote) as tracer:
             srcs = [None] * n
             srcs = srcs.save()
             for i, p in enumerate(sources):
                 with tracer.invoke(p):
                     srcs[i] = capture()
         srcs = [s.detach().cpu() for s in srcs]
-        with model.trace(**SAMPLING) as tracer:
+        with model.trace(**SAMPLING, **self.remote) as tracer:
             losses = [None] * n
             losses = losses.save()
             for i, p in enumerate(bases):
@@ -108,7 +110,7 @@ class VLLMSyncBackend(VLLMBackend):
 
         prompts = self.many(prompts, "vjp_batch")
         B = len(prompts)
-        with model.trace(**SAMPLING) as tracer:
+        with model.trace(**SAMPLING, **self.remote) as tracer:
             grads = [None] * (B * n)
             grads = grads.save()                     # slot i * n + L: prompt i, layer L
             for i, p in enumerate(prompts):
@@ -132,12 +134,12 @@ class VLLMSyncBackend(VLLMBackend):
         scores = []
         for i, (clean_prompt, corrupt_prompt) in enumerate(pairs):
             clean = [None] * n
-            with model.trace(clean_prompt, **SAMPLING):
+            with model.trace(clean_prompt, **SAMPLING, **self.remote):
                 a = acts_of(model)
                 for L in range(n):
                     clean[L] = a[L].save()
             corrupt, grads = [None] * n, [None] * n
-            with model.trace(corrupt_prompt, **SAMPLING):
+            with model.trace(corrupt_prompt, **SAMPLING, **self.remote):
                 a = acts_of(model)
                 for L in range(n):
                     a[L].requires_grad_(True)
@@ -174,7 +176,7 @@ class VLLMSyncBackend(VLLMBackend):
         """With `tokens`, each step's sampled token (`model.samples`, docs/models/vllm.md)."""
         prompts = self.many(prompts, "generate")
         with model.trace(temperature=0.0, top_p=1, max_tokens=new_tokens,
-                         min_tokens=new_tokens) as tracer:
+                         min_tokens=new_tokens, **self.remote) as tracer:
             rows = [None] * len(prompts)
             rows = rows.save()                       # pre-sized slots: each invoke fills its own
             for i, p in enumerate(prompts):
@@ -191,7 +193,7 @@ class VLLMSyncBackend(VLLMBackend):
                        *, new_tokens, bounded=True, keep_dtype=False, tokens=False):
         sources, bases = self.paired(source_prompts, base_prompts, "generate_patch")
         n = len(sources)
-        with model.trace(**SAMPLING) as tracer:
+        with model.trace(**SAMPLING, **self.remote) as tracer:
             clean = [None] * n
             clean = clean.save()
             for i, p in enumerate(sources):
@@ -199,7 +201,7 @@ class VLLMSyncBackend(VLLMBackend):
                     clean[i] = capture()
         clean_acts = [c.detach().cpu() for c in clean]
         with model.trace(temperature=0.0, top_p=1, max_tokens=new_tokens,
-                         min_tokens=new_tokens) as tracer:
+                         min_tokens=new_tokens, **self.remote) as tracer:
             rows = [None] * n
             rows = rows.save()
             for i, p in enumerate(bases):

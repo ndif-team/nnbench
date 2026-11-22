@@ -106,7 +106,8 @@ def test_opt_taps_name_each_family_blocks_where_vllm_mounts_them():
 @pytest.mark.parametrize("text,error", [
     ("images: {a: {}}\nconfigs: {default: {image: b}}\n", "names image"),
     ("images: {a: {}}\nconfigs: {default: {image: a, extra: 1}}\n", "takes"),
-    ("images: {a: {}}\nconfigs: {default: {image: a, options: {}, gpus: 0}}\n", "positive integer"),
+    ("images: {a: {}}\nconfigs: {default: {image: a, options: {}, gpus: -1}}\n", "gpus must be"),
+    ("images: {a: {}}\nconfigs: {default: {image: a, options: {}, ranks: 0}}\n", "ranks must be"),
     ("images: {a: {}}\nconfigs: {default: {image: a}}\n", "options mapping"),
     ("images: {a: {}}\nconfigs: {'bad name': {image: a}}\n", "config name"),
     ("images: {a: [x]}\nconfigs: {default: {image: a}}\n", "ARG names"),

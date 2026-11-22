@@ -27,7 +27,7 @@ class Config:
     image: str           # image key in the system's configs.yml
     build_args: dict     # Dockerfile ARG values of that image
     options: dict        # the engine options the worker receives (ISB_ENGINE_OPTIONS)
-    gpus: int = 1        # host GPUs the job reserves
+    gpus: int = 1        # host GPUs the job reserves (0: a client of a separately started server)
     ranks: int = 1       # processes per job (torchrun ranks when above 1)
 
     @property
@@ -89,9 +89,10 @@ def catalog(system, root=ROOT):
             raise ValueError(f"{path}: config {key!r} needs an options mapping "
                              "({} for the engine's defaults)")
         gpus, ranks = entry.get("gpus", 1), entry.get("ranks", 1)
-        for label, value in (("gpus", gpus), ("ranks", ranks)):
-            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-                raise ValueError(f"{path}: config {key!r}: {label} must be a positive integer")
+        for label, value, least in (("gpus", gpus, 0), ("ranks", ranks, 1)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < least:
+                raise ValueError(f"{path}: config {key!r}: {label} must be an integer of at least "
+                                 f"{least}")
         found[key] = Config(f"{system}/{key}", system, directory, image,
                             {k: str(v) for k, v in (images[image] or {}).items()}, options, gpus, ranks)
     return found

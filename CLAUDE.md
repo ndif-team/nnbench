@@ -59,8 +59,8 @@ semantic values and realization selectors. The worker binds effective params to 
 cell signature, records case requirements through `methodologies/requirements.py`, and gives
 each invocation fresh nested values prepared outside the timer. Protocol metadata indexes cells
 and provenance. Protocol metadata must never construct intervention programs. Backend selection
-belongs to the independent Compose launcher. The `vllm_sync` interface falls back to the
-`vllm_async` cell when no exact registration exists. Current contracts
+belongs to the independent Compose launcher. The `vllm_sync` and `vllm_serve` interfaces fall back
+to the `vllm_async` cell when no exact registration exists. Current contracts
 and acceptance checks live in `docs/design.md` §12.13.
 
 Main data flow: `scripts/bench.py` → frozen experiment/inputs → `isb.jobs.entry` (the system's

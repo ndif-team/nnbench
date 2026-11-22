@@ -1,10 +1,11 @@
-"""Local Docker Compose job lifecycle. Backend names are catalog entries, `<system>/<config>`
-(isb/jobs/layout.py), never engine keys."""
+"""Local job lifecycle: one Docker Compose project, Apptainer process group or host process per job.
+Backend names are catalog entries, `<system>/<config>` (isb/jobs/layout.py), never engine keys."""
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import sys
 import time
 import uuid
 
@@ -12,7 +13,7 @@ from . import apptainer
 from .contract import digest, file_digest, validate_result, write_json
 from .layout import ROOT, canonical, config, discover, system_dir  # noqa: F401  (re-exported for the CLI)
 
-LAUNCHERS = ("docker", "apptainer")
+LAUNCHERS = ("docker", "apptainer", "process")
 
 
 def default_launcher():
@@ -34,7 +35,9 @@ def compose(name, project, root=ROOT):
 
 def gpu_list(gpu, count):
     """The host GPUs a config reserves: `--gpu` and, for a config reserving several, the indices
-    after it."""
+    after it; none for a config reserving none."""
+    if count == 0:
+        return []
     if count == 1:
         return [str(gpu)]
     if not str(gpu).isdigit():
@@ -51,6 +54,25 @@ def environment(name, job, output, gpu, root=ROOT):
             "ISB_GPUS": ",".join(gpu_list(gpu, chosen.gpus)), "ISB_RANKS": str(chosen.ranks),
             "ISB_JOB_DIR": str(job.resolve()), "ISB_OUTPUT_DIR": str(output.resolve()),
             "ISB_UID": str(os.getuid()), "ISB_GID": str(os.getgid())}
+
+
+def process_command(env, root=ROOT):
+    """argv and extra environment of a job run as a host process (the `process` launcher): the
+    job's entrypoint in the interpreter ISB_PYTHON names (default: this one), which must hold the
+    backend's libraries. No image pins them, so the job's provenance is their only record."""
+    python = env.get("ISB_PYTHON") or sys.executable
+    return [python, "-m", "isb.jobs.entry"], {
+        "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1",
+        "CUDA_VISIBLE_DEVICES": env["ISB_GPUS"]}
+
+
+def check_launcher(name, launcher, root=ROOT):
+    """A config reserving no GPU is a client of a separately started server; only the process
+    launcher runs it (a container would need the server's network and, for a vLLM-based client, a
+    visible GPU)."""
+    if not config(name, root).gpus and launcher != "process":
+        raise ValueError(f"{name} reserves no GPU: it is a client of a separately started server "
+                         "and runs as a host process (--launcher process)")
 
 
 def configuration(name, root=ROOT, env=None):
@@ -155,9 +177,10 @@ def refuse_busy(state):
 
 def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, launcher="docker"):
     """Always collect an execution record and clean only this job's Compose project (Docker) or
-    process group (Apptainer)."""
+    process group (Apptainer, host process)."""
     # A config's job directory may sit inside another's (0-8-1/opt in 0-8-1): the directory may
     # exist, a previous job's record in it may not.
+    check_launcher(name, launcher, root)
     output.mkdir(parents=True, exist_ok=True)
     if (output / "execution.json").exists():
         raise FileExistsError(f"{output} already holds a job")
@@ -169,12 +192,18 @@ def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, 
               "launcher": launcher, "status": "running", "source": source_identity(root)}
     write_json(output / "execution.json", record)
     print(f"[run] {name} / {experiment['spec']['name']} → {output}", flush=True)
+    gpus = [gpu for gpu in env["ISB_GPUS"].split(",") if gpu]
     try:
-        state, waited = wait_idle(env["ISB_GPUS"].split(","))
-        record["gpus_before"] = {"state": state, "waited_s": waited,
-                                 "clocks": gpu_clocks(env["ISB_GPUS"].split(","))}
-        refuse_busy(state)
-        if launcher == "apptainer":
+        if gpus:
+            state, waited = wait_idle(gpus)
+            record["gpus_before"] = {"state": state, "waited_s": waited, "clocks": gpu_clocks(gpus)}
+            refuse_busy(state)
+        if launcher == "process":
+            argv, extra_env = process_command(env, root)
+            record["python"] = argv[0]
+            with (output / "execution.log").open("w") as log:
+                exit_code = apptainer.run(argv, {**env, **extra_env}, log, timeout)
+        elif launcher == "apptainer":
             argv, extra_env = apptainer.command(compose_file(name, root), root, env)
             with (output / "execution.log").open("w") as log:
                 exit_code = apptainer.run(argv, extra_env, log, timeout)
@@ -186,7 +215,7 @@ def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, 
                                            timeout=timeout).returncode
         record["exit_code"] = exit_code
         if exit_code:
-            raise RuntimeError(f"container exited {exit_code}; see execution.log")
+            raise RuntimeError(f"job exited {exit_code}; see execution.log")
         validate_result(output, experiment, name)
         if record["source"] != source_identity(root):
             raise RuntimeError("benchmark/backend source changed during job; rerun with stable sources")
@@ -199,9 +228,12 @@ def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, 
     except Exception as error:
         record.update(status="failed", error=str(error))
     finally:
-        record["gpus_after"] = {"clocks": gpu_clocks(env["ISB_GPUS"].split(","))}
+        if gpus:
+            record["gpus_after"] = {"clocks": gpu_clocks(gpus)}
         try:
-            if launcher == "apptainer":
+            if launcher == "process":
+                pass    # nothing to inspect or clean: run() waited for or killed the process group
+            elif launcher == "apptainer":
                 # The process group is gone (run() waited or killed it); the image is the .sif.
                 service, _ = apptainer.load_service(compose_file(name, root), env)
                 record["image_id"] = apptainer.image_identity(apptainer.sif_path(root, service["image"]))

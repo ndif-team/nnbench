@@ -1,4 +1,5 @@
-"""In-container entrypoint for the bundled backends: `python3 -m isb.jobs.entry`.
+"""Job entrypoint for the bundled backends, in a container or as a host process:
+`python3 -m isb.jobs.entry`.
 
 Resolves `ISB_BACKEND` (`<system>/<config>`) to its system's `backend.py` and `cells.py`
 (isb/jobs/layout.py), imports them as `backends.<system>.*` modules, and runs the shared worker
@@ -46,7 +47,9 @@ def main():
     from .worker import main as worker
 
     create_backend, _ = load(os.environ.get("ISB_BACKEND", ""))
-    worker(create_backend)
+    # A container mounts the job at /job and /output; a host process is given the directories.
+    worker(create_backend, job=os.environ.get("ISB_JOB_DIR", "/job"),
+           output=os.environ.get("ISB_OUTPUT_DIR", "/output"))
 
 
 if __name__ == "__main__":   # vLLM EngineCore uses spawn

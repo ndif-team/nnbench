@@ -35,11 +35,14 @@ from a directory tree. A config on the `default` image has no version segment (`
 `fp32`): it runs the Dockerfile's own ARG values. `image` names an entry of `images`; the image tag is
 `isb-<system>-<image>:local`. `options` is the JSON the worker receives as `ISB_ENGINE_OPTIONS` and
 hands to `create_backend`; every config names it (`{}` for the engine's defaults). `gpus` (default
-1) is how many host GPUs the job reserves, from `--gpu` on; `ranks` (default 1) is the number of
-processes per job (`torchrun` ranks for HF tensor parallelism; every rank runs the job and rank 0
-publishes it). `isb/jobs/layout.py` validates the file. For nnsight-vllm, `mode` is `sync` (the
-default: nnsight's documented `LLM` path, one `tracer.invoke` per unit in one trace), `async`
-(`AsyncLLM`, one request per unit) or `opt` (installed edits and plain requests, `cells_opt.py`).
+1) is how many host GPUs the job reserves, from `--gpu` on; 0 makes a client of a separately
+started server, which runs as a host process (`--launcher process`, in the Python environment
+`ISB_PYTHON` names) and which the container launchers refuse. `ranks` (default 1) is the number of processes per job (`torchrun` ranks for
+HF tensor parallelism; every rank runs the job and rank 0 publishes it). `isb/jobs/layout.py`
+validates the file. For nnsight-vllm, `mode` is `sync` (the default: nnsight's documented `LLM`
+path, one `tracer.invoke` per unit in one trace), `async` (`AsyncLLM`, one request per unit), `opt`
+(installed edits and plain requests, `cells_opt.py`) or `serve` (the sync form's traces sent to a
+running nnsight-serve at `ISB_SERVE_URL`, with `ISB_SERVE_API_KEY` when it takes a key).
 
 ## Run
 

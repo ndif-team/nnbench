@@ -33,9 +33,10 @@ from ..profiles import PROFILES
 CELLS = {}  # (methodology, family, backend) -> fn(be, model, prompts, **params)
 REALIZATIONS = {}  # same key -> alternative realization params, in declaration order
 
-# nnsight's other vLLM interface, which shares the vllm_async cells. A foreign system on vLLM
-# (e.g. vllm_lens) never inherits nnsight intervention code.
-NNSIGHT_VLLM_VARIANTS = frozenset({"vllm_sync"})
+# nnsight's other vLLM interfaces, which share the vllm_async cells: the sync engine and its traces
+# sent to an nnsight-serve. A foreign system on vLLM (e.g. vllm_lens) never inherits nnsight
+# intervention code.
+NNSIGHT_VLLM_VARIANTS = frozenset({"vllm_sync", "vllm_serve"})
 
 
 class Unsupported(Exception):
