@@ -203,7 +203,7 @@ SUITES = {s.name: s for s in (
                     "nnsight-vllm/0-8-1/async/tp4", "nnsight-vllm/0-7/async/tp4"),
           reference="nnsight-hf/0-8-1/gpu4", timeout=7200),
     # The fastest form each engine offers on nnsight 0.8.1, one prompt per call
-    # (docs/large-model-handoff.md on four GPUs): HF splitting the layers (gpu4) or sharding them with
+    # on four GPUs: HF splitting the layers (gpu4) or sharding them with
     # transformers tensor parallelism (tp4); on vLLM the default cell, installed edits, and edits with
     # CUDA-graph taps; plain vLLM 0.27.1 compiled and eager, the floor for each engine mode.
     Suite("llama70b-fastest",

@@ -1263,7 +1263,6 @@ plain engines from each backend's `__vanilla__` call.
   under TP), not a cell to patch here. 17 of 21 HF TP rows, 15 of 21 vLLM general rows and 12 of 21
   edit rows pass.
 - **Budget:** 1 h 31 min for both jobs on two H200s, most of it six loads of the 145 GB checkpoint.
-- Handoff for rerunning this elsewhere, with the open lens diagnosis: `docs/large-model-handoff.md`.
 
 ## Llama-3.3-70B on four A100s: request patterns on HF and vLLM, nnsight 0.5.15, 0.7.0 and 0.8.1 (2026-10-22)
 

@@ -29,7 +29,7 @@ This section is the single maintained **per-context status inventory**. Status v
 bench-measured; the findings themselves are described in `findings.md`. The original Level 0–1
 row set is FULLY measured for (GPT-2 × hf/vllm_async) by the **construct probes**, one minimal
 probe per row with a self-contained check (`scripts/constructs.py`). The 2026-06-12 full primitive traverse
-(`design.md` §3.8; `drafts/design-revision-2026-06-12.md` Part 1) added the rows marked
+(`design.md` §3.8) added the rows marked
 **UNTESTED** below — they are the probe queue, and **no measured status is ever invented for
 them**.
 
@@ -73,7 +73,7 @@ crossing them — so their rows live in the cross-edge table below.
 | run, steps=N (multi-token decode) | the decode loop's extent | ✓ | ✓: 8-step greedy decode, per-step logits match HF exactly (measured on the steered trajectory, the generation-time steering composition result; the plain decode appears only as its perf baseline) | iteration construct probes; gen_steering (the generation-time steering composition result) |
 | run, mode=fake (scan) | engine bypass | ✓: shapes correct, no kernels | **ERROR**: dies building `SamplingParams` on scan's `hook=True` kwarg, before fake mode is entered | construct probes; the edit/scan clean-error result; construct-gaps §5 |
 | run, early truncation (`tracer.stop()`) | request teardown mid-forward | UNTESTED | UNTESTED | traverse row; pure perf primitive (elide the rest of the forward) + a correctness question (are pre-stop saves preserved, does the engine survive?) |
-| dataset, batched realization (invoke) | the batch | runs; **model-side law failure** (dataset-lift, formerly "regime effect") on absolute-position families — batched GPT-2 diverges from its own per-prompt truth (pending the position_ids fix) | **ERROR** — gated on the dev checkout (async multi-prompt fix pending) | spec `expected` entries; `finding-batched-position-ids.md` |
+| dataset, batched realization (invoke) | the batch | runs; **model-side law failure** (dataset-lift, formerly "regime effect") on absolute-position families — batched GPT-2 diverges from its own per-prompt truth (pending the position_ids fix) | **ERROR** — gated on the dev checkout (async multi-prompt fix pending) | spec `expected` entries; `findings.md`, "Client tier: the batched-HF verdict depends on the nnsight commit" |
 | dataset, empty-invoke realization (`tracer.invoke()` — full combined batch; the documented out-of-order/trailing-code escape hatch) | the batch | UNTESTED | UNTESTED | traverse row; the recommended fix for two gotchas deserves a measured status |
 | step, manual-advance realization (`tracer.next()`) | the decode loop | UNTESTED | UNTESTED | traverse row; third spelling of the step quantifier (bounded/unbounded are measured — the unbounded-iteration saves-drop) |
 
@@ -164,8 +164,7 @@ sub-rows (bounded/unbounded; barriered/un-barriered/two-trace/session-var) and m
 carrying their evidence (the corresponding finding described in `findings.md`). Everything added
 by the 2026-06-12 traverse is UNTESTED. Coverage
 = footprint-needed entries minus probe-or-cell-exercised entries, computable from this one copy
-(no second status table, so the lists can't diverge). Out-of-scope rows (recorded with reasons
-in `drafts/design-revision-2026-06-12.md` Part 1): the NDIF plane (remote trace, session
+(no second status table, so the lists can't diverge). Out-of-scope rows: the NDIF plane (remote trace, session
 bundling, non-blocking jobs, `tracer.local()`, code shipping — deferred by the v1-scope decision; a future `ndif`
 backend column is reserved, no rows now), deprecated iteration forms, non-greedy sampling
 (breaks the determinism criterion), multi-backward, and extension/harness plumbing.

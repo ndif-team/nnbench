@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cross-system comparison on Delta via the Apptainer launcher (docs/delta-handoff.md).
+# Cross-system comparison on Delta via the Apptainer launcher.
 # Usage: sbatch [--job-name=NAME] slurm/delta-compare.slurm STAGE [ARGS]
 #   smoke             steps 2a-2d; exits nonzero if any job failed
 #   rebuild-full      rebuild transformer-lens, re-check its smoke rows, then `full`

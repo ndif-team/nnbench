@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Apptainer images for the cross-system comparison (docs/delta-handoff.md step 0).
+# Build Apptainer images for the cross-system comparison.
 # Usage: sbatch --job-name=isb-build-a slurm/delta-build.slurm BACKEND [BACKEND ...]
 # Each backend is built separately so one failure does not block the rest.
 #SBATCH --account=bdnh-delta-gpu

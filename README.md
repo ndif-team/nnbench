@@ -195,8 +195,7 @@ HF_HUB_OFFLINE=1 python scripts/bench.py run --suite cross-system --workload ste
 `slurm/delta-build.slurm` builds images and `slurm/delta-compare.slurm STAGE` runs the comparison
 stages (`fair`, `optimal`, `vllm-hook`, `micro`, ...) as batch jobs. Their `#SBATCH` headers
 (account, partition, node exclusions) and the storage paths in their bodies are those of one Delta
-allocation; set them for yours. [`docs/delta-handoff.md`](docs/delta-handoff.md) records a first
-run on Delta step by step (2026-09-30).
+allocation; set them for yours.
 
 ### Other tools
 
@@ -348,6 +347,7 @@ docs/                      results, design, guides and dated records
 | [backends/README.md](backends/README.md) | The backend file contract, configs, model access, adding a system |
 | [docs/writing-workloads.md](docs/writing-workloads.md) | How to write a workload and a cell, and what to run before pushing one |
 | [docs/request-patterns.md](docs/request-patterns.md) | The single-call regimes and the offline, closed-loop and open-loop patterns |
+| [docs/inference-benchmark-survey.md](docs/inference-benchmark-survey.md) | How LLM serving benchmarks issue requests, the survey behind the load patterns |
 | [docs/design.md](docs/design.md) | The living design: contracts, architectural decisions and their reasons |
 | [docs/findings.md](docs/findings.md) | Dated measurement records, each tied to the stack it ran on |
 | [docs/interp-methods-catalog.md](docs/interp-methods-catalog.md) | Interpretability methods and per-primitive status on nnsight |
@@ -355,16 +355,3 @@ docs/                      results, design, guides and dated records
 | [docs/causalab-portability-audit.md](docs/causalab-portability-audit.md) | The CausaLab vocabulary alignment and its update procedure |
 | [docs/perf-micro-design.md](docs/perf-micro-design.md) | Design of the perf microbenchmark (`scripts/perf.py`) |
 | [docs/references.md](docs/references.md) | Related work by category, with its connection to nnbench |
-
-The remaining files are records of one piece of work at one date. They describe the code as it
-was then, so names of backends, files and flags in them may no longer exist.
-
-| Record | Date | Content |
-|---|---|---|
-| [docs/large-model-handoff.md](docs/large-model-handoff.md) | 2026-10-22 | Handoff for the 72B comparison over two GPUs |
-| [docs/delta-handoff.md](docs/delta-handoff.md) | 2026-09-30 | Handoff for the cross-system comparison on NCSA Delta through Apptainer |
-| [docs/inference-benchmark-survey.md](docs/inference-benchmark-survey.md) | 2026-10-20 | Survey of how LLM serving benchmarks issue requests, used to design the load patterns |
-| [docs/benchmark-contract-validation.md](docs/benchmark-contract-validation.md) | 2026-09-10 | Validation of the execution and artifact contract |
-| [docs/runner-validation.md](docs/runner-validation.md) | 2026-09-08 | Validation of the independent backend runner |
-| [docs/drafts/](docs/drafts/) | 2026-06-12 | Design drafts folded into the design document; Part 1 of the revision is evidence the design cites |
-| [docs/finding-batched-position-ids.md](docs/finding-batched-position-ids.md) | 2026-06-08 | nnsight batched traces on padded prompts of absolute-position models |

@@ -439,10 +439,8 @@ category — with a definition (a named law failing, attributed to the model) in
 
 ### 3.8 The complete component list per level (traverse summary, 2026-06-12)
 
-The full 75-row primitive traverse of nnsight's user-facing surface — with `file:line` evidence,
-per-row inventory status, and the disposition of every row not yet measured — lives in
-`drafts/design-revision-2026-06-12.md` Part 1. The compact normative answer to "what is the
-complete component list per level":
+The 2026-06-12 traverse of nnsight's user-facing surface (75 primitives) gave this component list
+per level; the per-row status is in `interp-methods-catalog.md`:
 
 | level | complete component list |
 |---|---|
