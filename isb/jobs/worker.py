@@ -10,35 +10,36 @@ from pathlib import Path
 
 from .contract import check_experiment, expected_cells, file_digest, restore_spec, write_json
 from .schema import WIRE_VERSION
-
-
-def merge_requirements(required, configured):
-    for key in required.keys() & configured.keys():
-        if required[key] != configured[key]:
-            raise ValueError(f"backend option {key!r} conflicts with model requirement")
-    return {**required, **configured}
+from .session import LOAD_END, SESSION_VERSION, merge_requirements, slot_begin, slot_end  # noqa: F401
 
 
 def main(create_backend, job=Path("/job"), output=Path("/output")):
     """create_backend(spec) returns (backend instance, descriptive RunConfig)."""
     if int(os.environ.get("RANK", "0")) > 0:
-        # A torchrun rank other than 0 (HF tensor parallelism): it runs the same job in lockstep so
-        # the collectives line up, but its results duplicate rank 0's and are discarded.
+        # A torchrun rank other than 0 (HF tensor parallelism): it runs the same job or session in
+        # lockstep so the collectives line up, while its duplicate outputs are discarded.
         with tempfile.TemporaryDirectory(prefix=f"isb-rank{os.environ['RANK']}-") as scratch:
-            return _main(create_backend, job, scratch)
+            return _dispatch(create_backend, Path(job), Path(scratch))
+    return _dispatch(create_backend, Path(job), Path(output))
+
+
+def _dispatch(create_backend, job: Path, output: Path):
+    if (job / "session.json").is_file():
+        return _session(create_backend, job, output)
     return _main(create_backend, job, output)
 
 
-def _main(create_backend, job, output):
-    job, output = Path(job), Path(output)
-    output.mkdir(parents=True, exist_ok=True)
+def _base_identity() -> dict:
     identity = {"version": WIRE_VERSION}
     if os.environ.get("ISB_BACKEND"):
         identity["backend"] = os.environ["ISB_BACKEND"]
-    published = False
+    return identity
+
+
+def _restore_job(job: Path):
+    """Establish checksum-verified identity before spec restoration."""
+    identity = _base_identity()
     try:
-        # Establish only checksum-verified identity before restoration. Malformed jobs, input
-        # checksum failures, dependency imports, and spec restoration share the failure path.
         experiment = json.loads((job / "experiment.json").read_text())
         check_experiment(experiment)
         identity["experiment_id"] = experiment["id"]
@@ -49,20 +50,32 @@ def _main(create_backend, job, output):
         if "backend" not in identity:
             raise ValueError("ISB_BACKEND must identify the worker")
         spec, experiment = restore_spec(job)
+        return identity, spec, experiment
+    except Exception as error:
+        error._isb_identity = identity
+        raise
 
-        import torch
-        import isb.methodologies  # noqa: F401  # register explicit intervention functions
-        from isb.runs import resolve_provenance
-        from isb.sweep.execute import execute_run
 
+def _write_failure(output: Path, identity: dict, error: BaseException) -> None:
+    output.mkdir(parents=True, exist_ok=True)
+    write_json(output / "result.json", {**identity, "status": "failed", "error": repr(error)})
+
+
+def _publish_one(spec, experiment, identity, backend, run, base_provenance, output: Path, *,
+                 model=None) -> None:
+    import torch
+    from isb.sweep.execute import execute_run
+
+    output.mkdir(parents=True, exist_ok=True)
+    published = False
+    try:
         random.seed(experiment["seed"])
         torch.manual_seed(experiment["seed"])
-        backend, run = create_backend(spec)
-        provenance = {**resolve_provenance(run), "job": identity, "experiment": experiment}
+        provenance = {**base_provenance, "job": identity, "experiment": experiment}
         with tempfile.TemporaryDirectory(prefix=".partial-", dir=output) as staging:
             partial = Path(staging)
             execute_run(spec, run, str(partial), "result", backend=backend,
-                        interface=backend.name, provenance=provenance)
+                        interface=backend.name, provenance=provenance, model=model)
             artifact = torch.load(partial / "result.pt", map_location="cpu", weights_only=True)
             outputs, provenance = artifact["outputs"], artifact["provenance"]
             metadata = outputs.get(("__meta__",), {})
@@ -96,11 +109,109 @@ def _main(create_backend, job, output):
             "outputs_sha256": file_digest(output / "result.pt"),
         })
     except Exception as error:
-        traceback.print_exc()
         if published:
             (output / "result.pt").unlink(missing_ok=True)
-        write_json(output / "result.json", {**identity, "status": "failed", "error": repr(error)})
+        _write_failure(output, identity, error)
         raise
+
+
+def _main(create_backend, job: Path, output: Path):
+    output.mkdir(parents=True, exist_ok=True)
+    try:
+        identity, spec, experiment = _restore_job(job)
+        import torch  # noqa: F401
+        import isb.methodologies  # noqa: F401  # register explicit intervention functions
+        from isb.runs import resolve_provenance
+
+        random.seed(experiment["seed"])
+        torch.manual_seed(experiment["seed"])
+        backend, run = create_backend(spec)
+        base_provenance = resolve_provenance(run)
+        _publish_one(spec, experiment, identity, backend, run, base_provenance, output)
+    except Exception as error:
+        traceback.print_exc()
+        if not (output / "result.json").is_file():
+            _write_failure(output, getattr(error, "_isb_identity", _base_identity()), error)
+        raise
+
+
+def _session(create_backend, job: Path, output: Path):
+    """Run several compatible experiments against one loaded model instance."""
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((job / "session.json").read_text())
+    if not isinstance(manifest, dict) or manifest.get("version") != SESSION_VERSION:
+        raise ValueError(f"unsupported session manifest version {manifest.get('version')!r}")
+    entries = manifest.get("slots")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("session manifest must contain a nonempty slots list")
+
+    restored = []
+    first_error = None
+    for entry in entries:
+        slot = str(entry["slot"])
+        slot_out = output / slot
+        try:
+            identity, spec, experiment = _restore_job(job / slot)
+            if entry.get("experiment_id") and identity["experiment_id"] != entry["experiment_id"]:
+                raise ValueError("session slot experiment_id does not match manifest")
+            restored.append((slot, identity, spec, experiment, slot_out))
+        except Exception as error:
+            traceback.print_exc()
+            _write_failure(slot_out, getattr(error, "_isb_identity", _base_identity()), error)
+            first_error = first_error or error
+
+    if not restored:
+        raise first_error
+
+    try:
+        import torch  # noqa: F401
+        import isb.methodologies  # noqa: F401
+        from isb.perf.worker_memory import allow_callable_rpc, requested as worker_memory_requested
+        from isb.runs import resolve_provenance
+
+        if worker_memory_requested():
+            allow_callable_rpc()
+        _, _, first_spec, first_exp, _ = restored[0]
+        random.seed(first_exp["seed"])
+        torch.manual_seed(first_exp["seed"])
+        backend, run = create_backend(first_spec)
+        base_provenance = resolve_provenance(run)
+        active_repo = first_spec.repo
+        model = backend.load(active_repo)
+        print(LOAD_END, flush=True)
+    except Exception as error:
+        traceback.print_exc()
+        for _, identity, _, _, slot_out in restored:
+            _write_failure(slot_out, identity, error)
+        raise
+
+    try:
+        for index, (slot, identity, spec, experiment, slot_out) in enumerate(restored):
+            if index > 0:
+                candidate_be, candidate_run = create_backend(spec)
+                if (spec.repo, candidate_run) != (active_repo, run):
+                    # Safety fallback if a custom backend's create_backend varied RunConfig.
+                    backend.teardown(model)
+                    model = None
+                    backend, run = candidate_be, candidate_run
+                    base_provenance = resolve_provenance(run)
+                    active_repo = spec.repo
+                    model = backend.load(active_repo)
+            print(slot_begin(slot), flush=True)
+            try:
+                _publish_one(spec, experiment, identity, backend, run, base_provenance, slot_out,
+                             model=model)
+            except Exception as error:
+                traceback.print_exc()
+                first_error = first_error or error
+            finally:
+                print(slot_end(slot), flush=True)
+    finally:
+        if model is not None:
+            backend.teardown(model)
+
+    if first_error is not None:
+        raise first_error
 
 
 def options():

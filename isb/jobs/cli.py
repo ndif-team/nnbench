@@ -16,7 +16,8 @@ from .contract import prepare, write_json
 from .schema import PLAN_VERSION
 from . import apptainer
 from .local import (LAUNCHERS, ROOT, canonical, compose_file, config, configuration, default_launcher,
-                    discover, environment, run_job)
+                    discover, environment, run_job, run_session)
+from .session import plan_sessions
 
 
 def _positive(value):
@@ -120,6 +121,9 @@ def parser():
                      help="a check run: only the correctness checks' untimed calls, with no "
                           "timed trials, baseline or plain requests (a concurrent or open-loop "
                           "check pass keeps the pattern's warm-up request)")
+    run.add_argument("--no-share-engine", action="store_true",
+                     help="boot a fresh container and model load for every (experiment, backend) "
+                          "job instead of sharing one loaded engine across compatible experiments")
     scoring = commands.add_parser("score")
     scoring.add_argument("run", type=Path)
     scoring.add_argument("--strict", action="store_true")
@@ -178,17 +182,22 @@ def _run(args):
         target = pending.with_name(experiment["id"][:16])
         pending.rename(target)
         plan["experiments"].append(target.name)
-        jobs.append((target, experiment))
+        jobs.append((target, experiment, spec))
+    sessions = plan_sessions(jobs, args.backends, reference=args.reference,
+                             share=not args.no_share_engine, root=ROOT)
+    plan["share_engine"] = not args.no_share_engine
+    plan["engine_loads"] = len(sessions)
     plan["status"] = "running"
     write_json(directory / "plan.json", plan)
-    print(f"Run directory: {directory}", flush=True)
+    print(f"Run directory: {directory} ({len(jobs) * len(args.backends)} jobs in "
+          f"{len(sessions)} engine loads)", flush=True)
     failed = False
     try:
-        for job, experiment in jobs:
-            for name in args.backends:
-                record = run_job(name, job, experiment, job / name, gpu=args.gpu, timeout=args.timeout,
-                                 launcher=launcher)
-                failed |= record["status"] != "completed"
+        for index, session in enumerate(sessions):
+            records = run_session(session.backend, session.items,
+                                  directory / ".sessions" / f"session-{index}",
+                                  gpu=args.gpu, timeout=args.timeout, launcher=launcher)
+            failed |= any(record["status"] != "completed" for record in records)
         plan["status"] = "failed" if failed else "completed"
     except KeyboardInterrupt:
         plan["status"] = "cancelled"

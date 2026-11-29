@@ -130,5 +130,23 @@ class Backend:
         call does (vLLM-Hook removes the disk runs earlier calls read back). A load pass prepares all
         its calls before it starts, so one pass's runs stay until the next pass is prepared."""
 
+    def reset_experiment(self, model) -> None:
+        """Untimed cleanup between experiments that share a loaded model in one worker session:
+        runs `between_calls`, clears per-experiment GPU/task caches on wrapper models (`weights`,
+        `maps`, `transports`, `steers`, `directions`), and releases unused caching-allocator blocks
+        so subsequent experiments observe clean memory baselines."""
+        import gc
+
+        import torch
+
+        self.between_calls(model)
+        for attr in ("weights", "maps", "transports", "steers", "directions"):
+            cache = getattr(model, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def teardown(self, model) -> None:
         pass

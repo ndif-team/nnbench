@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import torch
 
+from ..oracle.checks import check_of, tensor_check
 from ..profiles import _resid
 from .observations import record_resolved
 from .registry import cell
+
+check_of("residual_readout")(tensor_check)
 
 
 @cell("residual_readout", family="*", backend="hf")

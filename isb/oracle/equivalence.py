@@ -52,3 +52,52 @@ def is_equivalent(metrics: dict, top1_thresh: float = 0.9, tv_tol: float = 0.05)
         and metrics["top1_agree"] >= top1_thresh
         and metrics["tv"] <= tv_tol
     )
+
+
+def compare_tensors(ref, got, *, atol: float = 1e-4) -> dict:
+    """Compare non-logit raw tensors (hidden states, attribution scores, Jacobians) by cosine
+    similarity, relative L2 distance and max absolute difference. Unlike logits, a uniform additive
+    shift or arbitrary rescaling corrupts raw representations and must fail."""
+    import torch
+
+    miss = {
+        "shape_match": False, "cosine_sim": 0.0, "rel_l2": float("inf"),
+        "max_abs": float("inf"), "has_ref": ref is not None,
+    }
+    if ref is None or got is None:
+        return miss
+    r = ref.float()
+    g = got.float()
+    if r.shape != g.shape and r.squeeze().shape == g.squeeze().shape:
+        r, g = r.squeeze(), g.squeeze()
+    if tuple(r.shape) != tuple(g.shape):
+        return {**miss, "has_ref": True}
+    if not bool(torch.isfinite(r).all() and torch.isfinite(g).all()):
+        return {**miss, "shape_match": True, "has_ref": True}
+
+    rf = r.reshape(-1)
+    gf = g.reshape(-1)
+    diff = rf - gf
+    max_abs = diff.abs().max().item() if diff.numel() else 0.0
+    ref_norm = rf.norm().item()
+    got_norm = gf.norm().item()
+    if ref_norm <= atol and got_norm <= atol:
+        cos_sim = 1.0
+        rel_l2 = 0.0
+    else:
+        denom = max(ref_norm * got_norm, 1e-30)
+        cos_sim = float(torch.dot(rf, gf).item() / denom)
+        rel_l2 = float(diff.norm().item() / max(ref_norm, atol))
+    return {
+        "shape_match": True, "cosine_sim": cos_sim, "rel_l2": rel_l2,
+        "max_abs": max_abs, "has_ref": True,
+    }
+
+
+def is_tensor_equivalent(metrics: dict, cos_thresh: float = 0.99, rel_l2_tol: float = 0.05,
+                         atol: float = 1e-4) -> bool:
+    return bool(
+        metrics["shape_match"]
+        and (metrics["max_abs"] <= atol
+             or (metrics["cosine_sim"] >= cos_thresh and metrics["rel_l2"] <= rel_l2_tol))
+    )

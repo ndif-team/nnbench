@@ -201,10 +201,12 @@ def score_experiment(directory, backends, reference=None, comparison="correctnes
                 expected = ref[1]["outputs"].get(refkey)
                 actual = artifact["outputs"].get(key)
                 effect = ref[1]["outputs"].get(("__meta__",), {}).get(("__effect__", key[0]))
+                row_effect = ((effect or {}).get("rows") or {}).get(row_label)
+                strong_effect = bool((effect and effect.get("strong"))
+                                     or (row_effect and row_effect.get("strong")))
                 if expected is None:
                     row["state"] = "NO_REFERENCE"
-                elif (spec["effect"] and regime_kind(key[0]).effect
-                      and (not effect or not effect.get("strong"))):
+                elif (spec["effect"] and regime_kind(key[0]).effect and not strong_effect):
                     row.update(state="INVALID_REFERENCE", error="missing or weak intervention effect")
                 elif not isinstance(expected, torch.Tensor):
                     row.update(state="INVALID_REFERENCE", error="expected tensor reference")

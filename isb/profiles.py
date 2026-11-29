@@ -16,7 +16,7 @@ Resolver lesson still holds).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 
 import torch
 
@@ -77,17 +77,6 @@ def _attr(obj, path: str):
 @dataclass(frozen=True)
 class ModelProfile(Family):
     """A family row (isb/models.py) with the module accessors the cells call."""
-
-    def for_backend(self, backend_name: str) -> "ModelProfile":
-        """The engine-specific view of this profile: identity on HF or when no prefix is declared;
-        on vLLM, the same profile with every module path behind the wrapper prefix."""
-        if not self.vllm_prefix or not backend_name.startswith("vllm"):
-            return self
-        p = self.vllm_prefix
-        return replace(self, blocks_path=f"{p}.{self.blocks_path}",
-                       norm_path=f"{p}.{self.norm_path}", head_path=f"{p}.{self.head_path}",
-                       logits_processor_path=f"{p}.{self.logits_processor_path}",
-                       vllm_prefix="")
 
     def default_residual(self, backend_name: str) -> str:
         kind = "vllm" if backend_name.startswith("vllm") else backend_name

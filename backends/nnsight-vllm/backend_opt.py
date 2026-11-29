@@ -20,7 +20,7 @@ import contextlib
 
 from isb.backends.base import prompts_of
 from isb.backends.vllm_sync import VLLMSyncBackend
-from isb.profiles import PROFILES
+from isb.jobs.session import spec_taps
 from isb.runs import EngineConfig, RunConfig
 
 EDIT = "isb-cell"                       # the one installed edit's name; every request names it
@@ -75,51 +75,15 @@ class NnsightOptBackend(VLLMSyncBackend):
         model.generate(prompts_of(units), max_tokens=new_tokens, min_tokens=new_tokens,
                        temperature=0.0, top_p=1, edits=[])
 
+    def reset_experiment(self, model) -> None:
+        with contextlib.suppress(Exception):
+            self.clear_edit()
+        super().reset_experiment(model)
+
     def teardown(self, model) -> None:
         with contextlib.suppress(Exception):
             self.clear_edit()
         super().teardown(model)
-
-
-def _layer_outputs(blocks, indices, n_layers):
-    """Tap locations of the outputs of the decoder layers `indices` of the block list at module
-    path `blocks` (negative indices count from the end)."""
-    return [f"{blocks}.{i}.output" for i in sorted({i % n_layers for i in indices})]
-
-
-def _listed(p):
-    """The layers one call's params name: `layers` when given, else `layer`."""
-    if p.get("layers") is not None:
-        return list(p["layers"])
-    return [p["layer"]] if p.get("layer") is not None else []
-
-
-def spec_taps(spec):
-    """The locations a spec's cells read or write: the smallest tap set for its graphs. A call
-    that reads and writes nothing at a layer (steering at alpha 0, a harvest with export off) adds
-    no tap, so a case's taps are exactly the layers its rows, baseline and effect check touch."""
-    params = [t.params for t in spec.tasks] + [spec.baseline.params]
-    if spec.effect is not None:
-        params += [spec.effect.baseline_params, spec.effect.perturbed_params]
-    m = PROFILES[spec.family].for_backend("vllm_sync")    # module paths on nnsight's vLLM envoy
-    blocks, n = m.blocks_path, spec.n_layers
-    if spec.methodology in ("logit_lens", "jacobian_lens"):      # both read decoder layer outputs
-        if any(p.get("layers", "all") == "all" for p in params):
-            return [f"{blocks}.*.output"]
-        return _layer_outputs(blocks, [i for p in params for i in p["layers"]], n)
-    if spec.methodology in ("steering", "gen_steering"):
-        return _layer_outputs(blocks, [i for p in params if p.get("alpha", 1) != 0
-                                       for i in _listed(p)], n)
-    if spec.methodology in ("residual_readout", "activation_harvest", "gen_capture"):
-        return _layer_outputs(blocks, [i for p in params if p.get("export", True)
-                                       for i in _listed(p)], n)
-    if spec.methodology == "activation_patching":     # its readouts (samples, logits) need no tap
-        return _layer_outputs(blocks, [p["layer"] for p in params if "layer" in p], n)
-    if spec.methodology == "ablation":
-        sub = {"mlp": m.mlp_name, "attn": m.attn_name}
-        return sorted({f"{blocks}.{p['layer']}.{sub[p['target']]}.output"
-                       for p in params if sub.get(p["target"])})
-    return []
 
 
 def create(spec, params):

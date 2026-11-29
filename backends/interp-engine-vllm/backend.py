@@ -63,18 +63,11 @@ class InterpEngineBackend(Backend):
         return model
 
     def plain(self, model, units, *, new_tokens=1):
-        """`generate_text` with no capture points and no steering spec, one request per prompt,
-        issued concurrently on the facade's loop for the scheduler to batch."""
-        import asyncio
+        """`generate_steps` with no capture points and no steering spec, one request per prompt,
+        issued concurrently on the facade's loop and checked for full `new_tokens` completion."""
+        from .cells import _ids, _next_tokens
 
-        ids = [model.tokenizer(prompt)["input_ids"] for prompt in prompts_of(units)]
-
-        async def all_of():
-            return await asyncio.gather(*(
-                model.engine.model.generate_text(row, max_tokens=new_tokens, temperature=0.0)
-                for row in ids))
-
-        model.engine.runner.run(all_of())
+        return _next_tokens(model, _ids(model, units), max_tokens=new_tokens)
 
     def collective_rpc(self, model, method, args=()):
         """`AsyncLLM.collective_rpc` of the engine interp-engine builds, one result per rank: the

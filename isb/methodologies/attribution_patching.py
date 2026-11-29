@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import torch
 
+from ..oracle.checks import check_of, tensor_check
 from ..profiles import _resid
 from .observations import record_resolved
 from .readout import final_logits
 from .registry import cell
+
+check_of("attribution_patching")(tensor_check)
 
 
 def _answer_ids(model, units):

@@ -18,10 +18,13 @@ import functools
 
 import torch
 
+from ..oracle.checks import check_of, tensor_check
 from ..profiles import _resid
 from .das import _d_model
 from .observations import record_resolved
 from .registry import cell
+
+check_of("jacobian_collect")(tensor_check)
 
 
 _ROW_BUDGET = 96 * 12 * 768         # GPT-2's copies x layers x width per backward

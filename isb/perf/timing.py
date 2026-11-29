@@ -42,8 +42,10 @@ def reset_peak_mem() -> None:
         import torch
 
         if torch.cuda.is_available():
+            # Reset peak allocated bytes without flushing PyTorch's caching allocator: calling
+            # empty_cache() here would force in-process backends (HF, 1-GPU TL) to re-run cudaMalloc
+            # inside the first timed trial while out-of-process vLLM workers keep warm pools.
             torch.cuda.reset_peak_memory_stats()
-            torch.cuda.empty_cache()
     except Exception:
         pass
 

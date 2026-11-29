@@ -399,7 +399,7 @@ class Workload:
     baseline: dict
     effect: Optional[Effect] = None
     warmup: int = 3
-    n_trials: int = 3
+    n_trials: int = 7
     # The load patterns (LOAD_KINDS) that match how this methodology is used: offline for dataset
     # studies, concurrent and open for interventions on live traffic. A suite's
     # load applies only to the workloads that declare it.

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 import uuid
+from pathlib import Path
 
 from . import apptainer
 from .contract import digest, file_digest, validate_result, write_json
 from .layout import ROOT, canonical, config, discover, system_dir  # noqa: F401  (re-exported for the CLI)
+from .session import SESSION_VERSION, split_session_log
 
 LAUNCHERS = ("docker", "apptainer")
 
@@ -223,3 +226,188 @@ def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, 
         write_json(output / "execution.json", record)
         print(f"[{record['status']}] {name}: {record.get('error', '')}", flush=True)
     return record
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def run_session(name, items, session_dir, *, gpu="0", timeout=1800, root=ROOT, launcher="docker"):
+    """Run one or more compatible `(job, experiment, output)` items on `name`, loading the engine
+    once when `len(items) > 1` while publishing each item's standard per-job artifacts."""
+    items = list(items)
+    if not items:
+        return []
+    if len(items) == 1:
+        job, experiment, output = items[0]
+        return [run_job(name, job, experiment, output, gpu=gpu, timeout=timeout, root=root,
+                        launcher=launcher)]
+
+    session_dir = Path(session_dir)
+    for _, _, output in items:
+        output.mkdir(parents=True, exist_ok=True)
+        if (output / "execution.json").exists():
+            raise FileExistsError(f"{output} already holds a job")
+
+    project = "isb-" + uuid.uuid4().hex[:20]
+    container = project + "-runner"
+    command = compose(name, project, root)
+    session_in = session_dir / "in"
+    session_out = session_dir / "out"
+    session_in.mkdir(parents=True, exist_ok=True)
+    session_out.mkdir(parents=True, exist_ok=True)
+
+    slots = []
+    for idx, (job, experiment, _) in enumerate(items):
+        slot = str(idx)
+        slots.append(slot)
+        slot_in = session_in / slot
+        slot_in.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(job / "experiment.json", slot_in / "experiment.json")
+        _link_or_copy(job / "inputs.jsonl", slot_in / "inputs.jsonl")
+    write_json(session_in / "session.json", {
+        "version": SESSION_VERSION,
+        "slots": [{"slot": str(idx), "experiment_id": experiment["id"]}
+                  for idx, (_, experiment, _) in enumerate(items)],
+    })
+
+    env = environment(name, session_in, session_out, gpu, root)
+    initial_source = source_identity(root)
+    records = []
+    for _, experiment, output in items:
+        rec = {"backend": name, "experiment_id": experiment["id"], "project": project,
+               "session_size": len(items), "launcher": launcher, "status": "running",
+               "source": initial_source}
+        write_json(output / "execution.json", rec)
+        records.append(rec)
+
+    names = ", ".join(exp["spec"]["name"] for _, exp, _ in items)
+    print(f"[session] {name} ({len(items)} experiments: {names})", flush=True)
+
+    total_timeout = timeout * len(items)
+    exit_code = None
+    launch_error = None
+    timed_out = False
+    cancelled = False
+    gpus_before = None
+
+    try:
+        state, waited = wait_idle(env["ISB_GPUS"].split(","))
+        gpus_before = {"state": state, "waited_s": waited,
+                       "clocks": gpu_clocks(env["ISB_GPUS"].split(","))}
+        refuse_busy(state)
+        session_log = session_dir / "execution.log"
+        if launcher == "apptainer":
+            argv, extra_env = apptainer.command(compose_file(name, root), root, env)
+            with session_log.open("w") as log:
+                exit_code = apptainer.run(argv, extra_env, log, total_timeout)
+        else:
+            configuration(name, root, env)
+            with session_log.open("w") as log:
+                exit_code = subprocess.run(command + ["run", "--name", container, "--no-TTY", "runner"],
+                                           env=env, stdout=log, stderr=subprocess.STDOUT,
+                                           timeout=total_timeout).returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        launch_error = f"session exceeded {total_timeout} seconds"
+    except KeyboardInterrupt:
+        cancelled = True
+        raise
+    except Exception as error:
+        launch_error = str(error)
+    finally:
+        gpus_after = {"clocks": gpu_clocks(env["ISB_GPUS"].split(","))}
+        image_id = None
+        image_error = None
+        cleanup_error = None
+        cleanup_log = session_dir / "cleanup.log"
+        try:
+            if launcher == "apptainer":
+                service, _ = apptainer.load_service(compose_file(name, root), env)
+                image_id = apptainer.image_identity(apptainer.sif_path(root, service["image"]))
+            else:
+                inspected = subprocess.run(["docker", "inspect", "--format", "{{.Image}}", container],
+                                           capture_output=True, text=True, timeout=15)
+                if inspected.returncode == 0:
+                    image_id = inspected.stdout.strip()
+                else:
+                    image_error = "could not record executed image identity"
+                with cleanup_log.open("w") as log:
+                    cleaned = subprocess.run(command + ["down", "--remove-orphans", "--timeout", "10"],
+                                             env=env, stdout=log, stderr=subprocess.STDOUT, timeout=30)
+                if cleaned.returncode:
+                    cleanup_error = "Compose cleanup failed; see cleanup.log"
+        except Exception as error:
+            cleanup_error = str(error)
+
+        raw_log = (session_dir / "execution.log").read_text(errors="replace") if (
+            session_dir / "execution.log").is_file() else ""
+        per_slot_logs = split_session_log(raw_log, slots)
+        source_changed = initial_source != source_identity(root)
+
+        for idx, ((_, experiment, output), rec) in enumerate(zip(items, records)):
+            slot = str(idx)
+            if gpus_before is not None:
+                rec["gpus_before"] = gpus_before
+            rec["gpus_after"] = gpus_after
+            if exit_code is not None:
+                rec["exit_code"] = exit_code
+            if image_id is not None:
+                rec["image_id"] = image_id
+            if cleanup_error is not None:
+                rec["cleanup_error"] = cleanup_error
+            if (session_dir / "execution.log").is_file():
+                (output / "execution.log").write_text(per_slot_logs[slot])
+            if cleanup_log.is_file():
+                shutil.copy2(cleanup_log, output / "cleanup.log")
+
+            slot_out = session_out / slot
+            for artifact_name in ("result.pt", "result.json"):
+                candidate = slot_out / artifact_name
+                if candidate.is_file():
+                    os.replace(candidate, output / artifact_name)
+
+            if cancelled:
+                rec.update(status="cancelled", error="interrupted")
+            elif launch_error is not None and not (output / "result.json").is_file():
+                rec.update(status="failed", error=launch_error)
+            else:
+                try:
+                    validate_result(output, experiment, name)
+                    if source_changed:
+                        raise RuntimeError(
+                            "benchmark/backend source changed during session; rerun with stable sources")
+                    if image_id is None and image_error:
+                        raise RuntimeError(image_error)
+                    if cleanup_error:
+                        rec.update(status="failed")
+                    else:
+                        rec["status"] = "completed"
+                        rec["exit_code"] = 0
+                except Exception as error:
+                    detail = str(error)
+                    if (output / "result.json").is_file():
+                        try:
+                            saved = json.loads((output / "result.json").read_text())
+                            if saved.get("status") == "failed" and saved.get("error"):
+                                detail = saved["error"]
+                        except Exception:
+                            pass
+                    elif timed_out and launch_error:
+                        detail = launch_error
+                    elif exit_code:
+                        detail = f"container exited {exit_code}; see execution.log"
+                    rec.update(status="failed", error=detail)
+            write_json(output / "execution.json", rec)
+            print(f"[{rec['status']}] {name} / {experiment['spec']['name']}: {rec.get('error', '')}",
+                  flush=True)
+
+        shutil.rmtree(session_dir, ignore_errors=True)
+        try:
+            session_dir.parent.rmdir()
+        except OSError:
+            pass
+    return records

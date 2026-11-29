@@ -686,60 +686,93 @@ def profile_call(prepare, *, warmup, n_trials):
     }
 
 
-def main(job=Path("/job"), output=Path("/output")):
-    import isb.methodologies  # noqa: F401  (registers the cells)
-    from isb.jobs.contract import restore_spec
-    from isb.jobs.entry import load
+def _profile_spec(spec, experiment, be, model, output: Path):
+    import vllm
     from isb.sweep.execute import _bind_case, _task_params, _timed_units
 
-    from .worker_memory import allow_callable_rpc
-
-    spec, experiment = restore_spec(job)
-    create_backend, _ = load(os.environ["ISB_BACKEND"])
-    random.seed(experiment["seed"])                    # as isb.jobs.worker seeds before the backend
+    random.seed(experiment["seed"])
     torch.manual_seed(experiment["seed"])
-    be, _ = create_backend(spec)
-    allow_callable_rpc()
-    model = be.load(spec.repo)
     rows = {}
-    try:
-        for regime in spec.regimes:
-            if regime.kind not in ("interactive", "generation"):
-                continue
-            units = _timed_units(regime)
-            new_tokens = regime.new_tokens or 1
-            wanted = json.loads(os.environ.get("ISB_PHASE_ROWS") or "null")   # null: every row
-            for label, params in [(task.label, task.params) for task in spec.tasks
-                                  if wanted is None or task.label in wanted] + [
-                    ("__vanilla__", None)]:
-                key = f"{regime.name}|{label}"
-                try:
-                    if params is None:          # the backend's own request, nothing attached
-                        prepare = functools.partial(functools.partial, be.plain, model, units,
-                                                    new_tokens=new_tokens)
-                    else:
-                        call = _bind_case(spec, be.name, _task_params(regime, params), {})
-                        prepare = functools.partial(call.prepare, be, model, units)
-                    rows[key] = {"regime": regime.name, "label": label,
-                                 "units_sha256": _units_sha(units), "new_tokens": new_tokens,
-                                 **profile_call(prepare, warmup=spec.warmup,
-                                                n_trials=spec.n_trials)}
-                    print(f"[phase] {key}: e2e {rows[key]['e2e_wall_ms']:.2f} ms "
-                          f"(uninstrumented {rows[key]['uninstrumented_e2e_ms']:.2f} ms) "
-                          f"{json.dumps(rows[key]['segments_raw_ms'])}", flush=True)
-                except Exception as error:      # isolated, as in the harness: later rows still run
-                    traceback.print_exc()
-                    rows[key] = {"error": repr(error)[:1000]}
-    finally:
-        be.teardown(model)
+    for regime in spec.regimes:
+        if regime.kind not in ("interactive", "generation"):
+            continue
+        units = _timed_units(regime)
+        new_tokens = regime.new_tokens or 1
+        wanted = json.loads(os.environ.get("ISB_PHASE_ROWS") or "null")   # null: every row
+        for label, params in [(task.label, task.params) for task in spec.tasks
+                              if wanted is None or task.label in wanted] + [
+                ("__vanilla__", None)]:
+            key = f"{regime.name}|{label}"
+            try:
+                if params is None:          # the backend's own request, nothing attached
+                    prepare = functools.partial(functools.partial, be.plain, model, units,
+                                                new_tokens=new_tokens)
+                else:
+                    call = _bind_case(spec, be.name, _task_params(regime, params), {})
+                    prepare = functools.partial(call.prepare, be, model, units)
+                rows[key] = {"regime": regime.name, "label": label,
+                             "units_sha256": _units_sha(units), "new_tokens": new_tokens,
+                             **profile_call(prepare, warmup=spec.warmup,
+                                            n_trials=spec.n_trials)}
+                print(f"[phase] {key}: e2e {rows[key]['e2e_wall_ms']:.2f} ms "
+                      f"(uninstrumented {rows[key]['uninstrumented_e2e_ms']:.2f} ms) "
+                      f"{json.dumps(rows[key]['segments_raw_ms'])}", flush=True)
+            except Exception as error:      # isolated, as in the harness: later rows still run
+                traceback.print_exc()
+                rows[key] = {"error": repr(error)[:1000]}
     output.mkdir(parents=True, exist_ok=True)
-    import vllm
-
     (output / "phase_profile.json").write_text(json.dumps({
         "backend": os.environ["ISB_BACKEND"], "case": spec.name,
         "engine_options": json.loads(os.environ.get("ISB_ENGINE_OPTIONS") or "{}"),
         "vllm_version": vllm.__version__, "experiment_id": experiment["id"], "rows": rows},
         indent=1))
+
+
+def main(job=Path("/job"), output=Path("/output")):
+    import isb.methodologies  # noqa: F401  (registers the cells)
+    from isb.jobs.contract import restore_spec
+    from isb.jobs.entry import load
+    from isb.jobs.session import LOAD_END, SESSION_VERSION, slot_begin, slot_end
+
+    from .worker_memory import allow_callable_rpc
+
+    job, output = Path(job), Path(output)
+    create_backend, _ = load(os.environ["ISB_BACKEND"])
+    allow_callable_rpc()
+
+    if (job / "session.json").is_file():
+        manifest = json.loads((job / "session.json").read_text())
+        if manifest.get("version") != SESSION_VERSION:
+            raise ValueError(f"unsupported session version {manifest.get('version')!r}")
+        items = [(str(s["slot"]), *restore_spec(job / str(s["slot"]))) for s in manifest["slots"]]
+        _, first_spec, first_exp = items[0]
+        random.seed(first_exp["seed"])
+        torch.manual_seed(first_exp["seed"])
+        be, _ = create_backend(first_spec)
+        model = be.load(first_spec.repo)
+        print(LOAD_END, flush=True)
+        try:
+            for idx, (slot, spec, experiment) in enumerate(items):
+                print(slot_begin(slot), flush=True)
+                try:
+                    _profile_spec(spec, experiment, be, model, output / slot)
+                finally:
+                    if idx + 1 < len(items):
+                        be.reset_experiment(model)
+                    print(slot_end(slot), flush=True)
+        finally:
+            be.teardown(model)
+        return
+
+    spec, experiment = restore_spec(job)
+    random.seed(experiment["seed"])                    # as isb.jobs.worker seeds before the backend
+    torch.manual_seed(experiment["seed"])
+    be, _ = create_backend(spec)
+    model = be.load(spec.repo)
+    try:
+        _profile_spec(spec, experiment, be, model, output)
+    finally:
+        be.teardown(model)
 
 
 def _units_sha(units):

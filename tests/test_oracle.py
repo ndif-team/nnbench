@@ -12,9 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch  # noqa: E402
 
 from isb.oracle.checks import (  # noqa: E402
-    generated_tokens_match, probabilities_match, read_matches,
+    check_for, generated_tokens_match, probabilities_match, read_matches, tensors_match,
 )
-from isb.oracle.equivalence import compare, is_equivalent  # noqa: E402
+from isb.oracle.equivalence import (  # noqa: E402
+    compare, compare_tensors, is_equivalent, is_tensor_equivalent,
+)
 
 
 def test_generated_tokens_are_compared_up_to_the_first_flip():
@@ -101,6 +103,26 @@ def test_unrelated_is_not_equivalent():
 def test_missing_reference_is_not_equivalent():
     m = compare(None, torch.randn(4, 1, 10))
     assert not m["has_ref"] and not is_equivalent(m)
+
+
+def test_raw_tensor_oracle_rejects_uniform_shift_and_rescaling():
+    """Unlike vocabulary logits, raw hidden states, Jacobians, and attribution vectors must reject
+    uniform additive shifts and arbitrary rescaling while accepting bf16 rounding."""
+    ref = torch.randn(8, 64)
+    bf16_copy = ref.bfloat16().float()
+    assert is_tensor_equivalent(compare_tensors(ref, bf16_copy))
+    assert tensors_match(ref.bfloat16(), ref)[0]
+    # A uniform shift leaves softmax/argmax unchanged, so compare() passes it, while compare_tensors()
+    # catches it immediately.
+    shifted = ref + 50.0
+    assert is_equivalent(compare(ref, shifted))
+    assert not is_tensor_equivalent(compare_tensors(ref, shifted))
+    assert not is_tensor_equivalent(compare_tensors(ref, ref * 5.0))
+    for method in ("activation_harvest", "gen_capture", "residual_readout",
+                   "attribution_patching", "jacobian_collect"):
+        passed, _ = check_for(method)(ref, shifted, {})
+        assert not passed, f"{method} accepted a shifted raw tensor"
+        assert check_for(method)(ref, bf16_copy, {})[0]
 
 
 def _run_all():

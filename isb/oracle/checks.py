@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import functools
 
-from .equivalence import compare, is_equivalent
+from .equivalence import compare, compare_tensors, is_equivalent, is_tensor_equivalent
 
 CHECKS = {}   # methodology -> check
 TIMED = {}    # methodology -> timed check
@@ -108,10 +108,23 @@ def top_tokens_match(timed, checked):
 
 
 def read_matches(timed, checked):
-    """A read's timed tensor, in the dtype the system returned it, against the check call's copy
-    of the same units under the equivalence gate."""
+    """A logit-producing read's timed tensor (for example jacobian_lens), in the dtype the system
+    returned it, against the check call's copy of the same units under the logit equivalence gate."""
     metrics = compare(checked, timed.float())
     return is_equivalent(metrics), metrics
+
+
+def tensor_check(expected, actual, case):
+    """Cross-system equivalence check for raw non-logit tensors (hidden-state exports, Jacobians,
+    and attribution vectors), gating on cosine similarity and relative L2 error."""
+    metrics = compare_tensors(expected, actual)
+    return is_tensor_equivalent(metrics), metrics
+
+
+def tensors_match(timed, checked):
+    """A raw tensor read's timed output against its fp32 check output under cosine + relative L2."""
+    metrics = compare_tensors(checked, timed.float())
+    return is_tensor_equivalent(metrics), metrics
 
 
 def probabilities_match(timed, checked):

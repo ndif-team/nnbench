@@ -318,6 +318,15 @@ def _plain(spec, regime, be, model, record):
     record["new_tokens"] = new_tokens
 
     def prepare(units):
+        if new_tokens > 1 and units and isinstance(units[0], tuple):
+            sources = [u[0] for u in units]
+            targets = [u[1] for u in units]
+
+            def paired_plain():
+                be.plain(model, sources, new_tokens=1)
+                return be.plain(model, targets, new_tokens=new_tokens)
+
+            return paired_plain
         return functools.partial(be.plain, model, units, new_tokens=new_tokens)
 
     try:
@@ -440,6 +449,30 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
                 _failure(effect, e)
         else:
             effect["error"] = "Effect check failed; see baseline and perturbed call records"
+        # Also record each default row's own effect against the unperturbed baseline so a strong row
+        # (such as MLP ablation) is not invalidated when a different proxy row (such as 1-layer
+        # attention ablation) falls below the TV floor.
+        if "baseline" in values:
+            import torch
+
+            base_val = values["baseline"]
+            if isinstance(base_val, torch.Tensor):
+                per_row = {}
+                for task in spec.tasks:
+                    row_val = outputs.get((name, task.label))
+                    if isinstance(row_val, torch.Tensor) and row_val.shape == base_val.shape:
+                        row_eff = {}
+                        try:
+                            row_eff.update(compute_effect_size(
+                                base_val, row_val,
+                                tv_floor=spec.effect.tv_floor,
+                                top1_ceiling=spec.effect.top1_ceiling))
+                            _success(row_eff)
+                        except Exception as e:
+                            _failure(row_eff, e)
+                        per_row[task.label] = row_eff
+                if per_row:
+                    effect["rows"] = per_row
 
 
 def _run_coordinates(spec, interface: str) -> dict:
@@ -492,21 +525,23 @@ def _layer_count(model):
 
 
 def execute_run(spec, run: RunConfig, out_dir: str, run_name: str,
-                backend=None, interface=None, provenance=None) -> str:
+                backend=None, interface=None, provenance=None, model=None) -> str:
     """Run every (regime, task) cell of `spec` on `run`'s stack; write outputs + provenance.
     Returns the outputs path. Cell errors are isolated and recorded in meta, never fatal to the
-    run (the engine survives; later cells still execute)."""
+    run (the engine survives; later cells still execute). When `model` is passed in, the caller
+    owns its `load`/`teardown` lifecycle across experiments and `reset_experiment` runs here."""
     prov = resolve_provenance(run) if provenance is None else deepcopy(provenance)
     be = make_backend(run, spec) if backend is None else backend
     iface = cell_interface(run) if interface is None else interface
     prov["coordinates"] = _run_coordinates(spec, iface)
 
     outputs, meta = {}, {}
-    model = None
-    if worker_memory_requested():
+    owns_model = model is None
+    if owns_model and worker_memory_requested():
         allow_callable_rpc()             # before the engine starts: the worker-memory RPC
     try:
-        model = be.load(spec.repo)
+        if owns_model:
+            model = be.load(spec.repo)
         count = _layer_count(model) if spec.n_layers is not None else None
         if count is not None and count != spec.n_layers:
             raise ValueError(f"{spec.repo} has {count} layers; the model row says {spec.n_layers}")
@@ -527,7 +562,10 @@ def execute_run(spec, run: RunConfig, out_dir: str, run_name: str,
         for regime in spec.regimes:
             _execute_regime(spec, regime, iface, be, model, meta, outputs)
     finally:
-        if model is not None:
+        if not owns_model and model is not None:
+            with contextlib.suppress(Exception):
+                be.reset_experiment(model)
+        elif owns_model and model is not None:
             be.teardown(model)
 
     outputs[("__meta__",)] = meta

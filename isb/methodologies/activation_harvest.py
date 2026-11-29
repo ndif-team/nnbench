@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import torch
 
-from ..oracle.checks import read_matches, timed_check_of
+from ..oracle.checks import check_of, tensor_check, tensors_match, timed_check_of
 from ..profiles import _resid
 from .observations import record_resolved
 from .readout import next_token
 from .registry import cell
 
-timed_check_of("activation_harvest")(read_matches)
+check_of("activation_harvest")(tensor_check)
+timed_check_of("activation_harvest")(tensors_match)
 
 
 def _layers(layer, layers, export):

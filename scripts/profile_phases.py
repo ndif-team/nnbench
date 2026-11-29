@@ -16,6 +16,7 @@ writes DIR/latency_breakdown-<attribution>.json (the event attribution by defaul
 """
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import uuid
@@ -24,9 +25,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from isb.jobs.contract import prepare  # noqa: E402
+from isb.jobs.contract import prepare, write_json  # noqa: E402
 from isb.jobs.local import (canonical, compose, config, configuration,  # noqa: E402
                              environment, refuse_busy, wait_idle)
+from isb.jobs.session import SESSION_VERSION, plan_sessions, split_session_log  # noqa: E402
 from isb.perf.phase_profiler import ATTRIBUTIONS, split_with_floors  # noqa: E402
 from isb.suites import Entry, cases  # noqa: E402
 
@@ -72,6 +74,9 @@ def main():
     ap.add_argument("--trace-only", action="store_true",
                     help="open the trace session but record no region boundaries: the tracing's "
                          "own cost")
+    ap.add_argument("--no-share-engine", action="store_true",
+                    help="boot a fresh container per (case, backend) instead of sharing one "
+                         "loaded engine across compatible cases")
     args = ap.parse_args()
     if args.combine:
         return combine(args.combine, args.attribution)
@@ -82,26 +87,74 @@ def main():
                             regimes=("interactive", "generation"))])
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     directory = args.out.resolve() / f"{stamp}-{uuid.uuid4().hex[:8]}"
-    failed = False
+    jobs = []
     for spec in specs:
         job = directory / spec.name.replace("/", "-").replace("@", "-") / "job"
-        prepare(spec, job)
-        for name in [canonical(b) for b in args.backends]:
-            output = job.parent / name.replace("/", "-")
+        experiment = prepare(spec, job)
+        jobs.append((job, experiment, spec))
+
+    backends = [canonical(b) for b in args.backends]
+    sessions = plan_sessions(jobs, backends, share=not args.no_share_engine)
+    failed = False
+    for s_idx, sess in enumerate(sessions):
+        name = sess.backend
+        items = [(job, exp, job.parent / name.replace("/", "-")) for job, exp, _ in sess.items]
+        if len(items) == 1:
+            (job, _, output), = items
             code = run(name, job, output, args.gpu, args.timeout, args.rows,
                        marks=not args.trace_only)
+            outputs_to_check = [(job, output)]
+        else:
+            s_dir = directory / ".sessions" / f"p-{s_idx}"
+            s_in, s_out = s_dir / "in", s_dir / "out"
+            s_in.mkdir(parents=True, exist_ok=True)
+            s_out.mkdir(parents=True, exist_ok=True)
+            slots = []
+            for idx, (job, exp, _) in enumerate(items):
+                slot = str(idx)
+                slots.append(slot)
+                (s_in / slot).mkdir(parents=True, exist_ok=True)
+                shutil.copy2(job / "experiment.json", s_in / slot / "experiment.json")
+                shutil.copy2(job / "inputs.jsonl", s_in / slot / "inputs.jsonl")
+            write_json(s_in / "session.json", {
+                "version": SESSION_VERSION,
+                "slots": [{"slot": str(i), "experiment_id": e["id"]}
+                          for i, (_, e, _) in enumerate(items)],
+            })
+            code = run(name, s_in, s_out, args.gpu, args.timeout * len(items), args.rows,
+                       marks=not args.trace_only)
+            raw_log = (s_out / "execution.log").read_text(errors="replace") if (
+                s_out / "execution.log").is_file() else ""
+            split_logs = split_session_log(raw_log, slots)
+            outputs_to_check = []
+            for idx, (job, _, output) in enumerate(items):
+                slot = str(idx)
+                output.mkdir(parents=True, exist_ok=True)
+                (output / "execution.log").write_text(split_logs[slot])
+                cand = s_out / slot / "phase_profile.json"
+                if cand.is_file():
+                    cand.replace(output / "phase_profile.json")
+                outputs_to_check.append((job, output))
+            shutil.rmtree(s_dir, ignore_errors=True)
+            try:
+                s_dir.parent.rmdir()
+            except OSError:
+                pass
+
+        for job, output in outputs_to_check:
+            spec_label = job.parent.name
             profile = output / "phase_profile.json"
             if code != 0 or not profile.exists():
                 failed = True
-                print(f"[failed] {spec.name} | {name}: exit {code}; see {output / 'execution.log'}")
+                print(f"[failed] {spec_label} | {name}: exit {code}; see {output / 'execution.log'}")
                 continue
             for key, row in json.loads(profile.read_text())["rows"].items():
                 if "error" in row:
-                    print(f"{spec.name} | {name} | {key} | ERROR {row['error'][:200]}")
+                    print(f"{spec_label} | {name} | {key} | ERROR {row['error'][:200]}")
                     continue
                 seg = " ".join(f"{k}={v:.2f}" for k, v in row["segments_raw_ms"].items())
                 c = row["conservation"]
-                print(f"{spec.name} | {name} | {key} | e2e={row['e2e_wall_ms']:.2f} "
+                print(f"{spec_label} | {name} | {key} | e2e={row['e2e_wall_ms']:.2f} "
                       f"uninstrumented={row['uninstrumented_e2e_ms']:.2f} {seg} | "
                       f"gap={c['max_abs_gap_ms']:.3f} ordered={c['all_ordered']} "
                       f"single={c['single_request']}")

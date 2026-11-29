@@ -23,7 +23,7 @@ to MEASURE the family; the 30B-A3B is MoE (`n_routed_experts=128`, top-6, +1 sha
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 @dataclass(frozen=True)
@@ -67,6 +67,17 @@ class Family:
         names = {"attn": self.attn_name, "mlp": self.mlp_name}
         found = {key for key, value in names.items() if value is not None}
         return frozenset(found | ({"mixer"} if self.mixer else set()))
+
+    def for_backend(self, backend_name: str) -> "Family":
+        """The engine-specific view of this family: identity on HF or when no prefix is declared;
+        on vLLM, the same family with every module path behind the wrapper prefix."""
+        if not self.vllm_prefix or not backend_name.startswith("vllm"):
+            return self
+        p = self.vllm_prefix
+        return replace(self, blocks_path=f"{p}.{self.blocks_path}",
+                       norm_path=f"{p}.{self.norm_path}", head_path=f"{p}.{self.head_path}",
+                       logits_processor_path=f"{p}.{self.logits_processor_path}",
+                       vllm_prefix="")
 
 
 _FUSED_ON_VLLM = {"hf": "plain", "vllm": "fused"}
