@@ -153,7 +153,6 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
 
 
 cell("attention_pattern", family="llama", backend="transformer_lens_opt")(attention_pattern)
-cell("gen_capture", family="llama", backend="transformer_lens_opt")(gen_capture)
 cell("gen_patching", family="*", backend="transformer_lens_opt")(gen_patching)
 cell("das", family="*", backend="transformer_lens_opt")(das)
 cell("attribution_patching", family="*", backend="transformer_lens_opt")(_autograd_unsupported)

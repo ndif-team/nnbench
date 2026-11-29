@@ -600,7 +600,7 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False
 
 
 @cell("das", family="*", backend="vllm_lens")
-def das(be, model, units, *, train=0, **kwargs):
+def das(be, model, m, units, *, train=0, **kwargs):
     if train:
         raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Lens exposes "
                           "forward hooks only, with no autograd backward graph to fit a rotation")
@@ -610,6 +610,6 @@ def das(be, model, units, *, train=0, **kwargs):
 
 @cell("attribution_patching", family="*", backend="vllm_lens")
 @cell("jacobian_collect", family="*", backend="vllm_lens")
-def _autograd_unsupported(be, model, units, **kwargs):
+def _autograd_unsupported(be, model, m, units, **kwargs):
     raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Lens exposes "
                       "forward hooks only, so backward-pass gradients are unavailable")

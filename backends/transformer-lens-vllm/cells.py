@@ -363,13 +363,13 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
 
 
 @cell("gen_patching", family="*", backend="transformer_lens")
-def gen_patching(be, model, units, **kwargs):
+def gen_patching(be, model, m, units, **kwargs):
     raise Unsupported("the vLLM driver runs one forward per call (max_new_tokens=1 only) and the "
                       "bridge has no multi-step generate() loop")
 
 
 @cell("das", family="*", backend="transformer_lens")
-def das(be, model, units, *, train=0, **kwargs):
+def das(be, model, m, units, *, train=0, **kwargs):
     if train:
         raise Unsupported("vLLM workers run under torch.inference_mode() and VLLMDriver exposes "
                           "forward interventions only, with no autograd backward pass")
@@ -379,6 +379,6 @@ def das(be, model, units, *, train=0, **kwargs):
 
 @cell("attribution_patching", family="*", backend="transformer_lens")
 @cell("jacobian_collect", family="*", backend="transformer_lens")
-def _autograd_unsupported(be, model, units, **kwargs):
+def _autograd_unsupported(be, model, m, units, **kwargs):
     raise Unsupported("vLLM workers run under torch.inference_mode() and VLLMDriver exposes "
                       "forward interventions only, with no autograd backward pass")

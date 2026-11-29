@@ -451,13 +451,13 @@ for _workload, _fn in (("logit_lens", logit_lens), ("steering", steering),
 
 
 @cell("gen_patching", family="*", backend="vllm_hook")
-def gen_patching(be, model, units, **kwargs):
+def gen_patching(be, model, m, units, **kwargs):
     raise Unsupported("vLLM-Hook loads one fixed worker extension per engine (read-only hidden-state "
                       "probe or static 1D last-token steer) and cannot transplant a [T, d] snapshot")
 
 
 @cell("das", family="*", backend="vllm_hook")
-def das(be, model, units, *, train=0, **kwargs):
+def das(be, model, m, units, *, train=0, **kwargs):
     if train:
         raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Hook exposes "
                           "no autograd backward pass")
@@ -467,6 +467,6 @@ def das(be, model, units, *, train=0, **kwargs):
 
 @cell("attribution_patching", family="*", backend="vllm_hook")
 @cell("jacobian_collect", family="*", backend="vllm_hook")
-def _autograd_unsupported(be, model, units, **kwargs):
+def _autograd_unsupported(be, model, m, units, **kwargs):
     raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Hook exposes "
                       "read/steer worker extensions only, with no autograd backward pass")
