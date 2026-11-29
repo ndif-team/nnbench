@@ -93,6 +93,10 @@ def audit_run_dir(run_dir: Path) -> tuple[list[str], list[str], dict]:
             loc = f"{run_dir.name}:{spec_name}:{backend}:{cell.get('label')}"
             if st in ("JOB_FAILED", "NO_REFERENCE", "INCOMPATIBLE", "INVALID_OUTPUT"):
                 errors.append(f"{loc} -> hard failure state {st} ({cell.get('error')})")
+            elif st == "ERROR" and backend == exp.get("reference"):
+                errors.append(f"{loc} -> reference backend failed with ERROR ({cell.get('error')})")
+            elif st == "ERROR":
+                warnings.append(f"{loc} -> candidate ERROR ({cell.get('error')})")
             elif st == "INVALID_REFERENCE":
                 warnings.append(f"{loc} -> INVALID_REFERENCE (weak reference effect: {cell.get('error')})")
             if st == "UNSUPPORTED" and not cell.get("unsupported") and not backend.startswith("vllm-plain"):
@@ -111,8 +115,11 @@ def audit_run_dir(run_dir: Path) -> tuple[list[str], list[str], dict]:
             if med and not cell.get("saturated") and not backend.startswith(("nnsight-hf/", "vllm-plain/")):
                 if cell.get("overhead_vs_vanilla") is None:
                     warnings.append(f"{loc} -> timed vLLM row missing overhead_vs_vanilla")
-                # no floor matched; a matched floor that saturated leaves the ratio None by design
-                if has_plain_vllm and cell.get("plain_vllm") is None:
+                # no floor matched; a matched floor that saturated leaves the ratio None by design.
+                # Breakable CUDA-graph configs without torch.compile (opt/taps, static) record
+                # plain_vllm_default when no CUDA-graph-without-compile plain floor exists.
+                if (has_plain_vllm and cell.get("plain_vllm") is None
+                        and cell.get("plain_vllm_default") is None):
                     errors.append(f"{loc} -> timed vLLM row missing overhead_vs_plain_vllm (check matching vllm-plain version/eager config)")
 
     summary = {

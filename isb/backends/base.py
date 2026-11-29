@@ -129,6 +129,11 @@ class Backend:
         """Untimed work run as each call is prepared: the benchmark's own housekeeping that no user
         call does (vLLM-Hook removes the disk runs earlier calls read back). A load pass prepares all
         its calls before it starts, so one pass's runs stay until the next pass is prepared."""
+        import sys
+
+        torch = sys.modules.get("torch")
+        if torch is not None and not torch.is_inference_mode_enabled() and not torch.is_grad_enabled():
+            torch.set_grad_enabled(True)
 
     def reset_experiment(self, model) -> None:
         """Untimed cleanup between experiments that share a loaded model in one worker session:

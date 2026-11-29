@@ -18,8 +18,9 @@ import torch
 from isb.methodologies.registry import Unsupported, cell
 from isb.data import locate
 
-from .cells import (_ids, _jlens_maps, _last_rows, _patch_requests, _steer_requests, _transported,
-                    _weight, _wire, activation_harvest, gen_capture, residual_readout)
+from .cells import (_autograd_unsupported, _ids, _jlens_maps, _last_rows, _patch_requests,
+                    _steer_requests, _transported, _weight, _wire, activation_harvest,
+                    attention_pattern, das, gen_capture, gen_patching, residual_readout)
 
 
 def _next_tokens(be, model, prompts, intervene=None):
@@ -149,3 +150,11 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
     intervene = None if target == "none" else {site: {"op": "suppress"}}
     read = _final_logits if check else _next_tokens
     return read(be, model, units, intervene)
+
+
+cell("attention_pattern", family="llama", backend="transformer_lens_opt")(attention_pattern)
+cell("gen_capture", family="llama", backend="transformer_lens_opt")(gen_capture)
+cell("gen_patching", family="*", backend="transformer_lens_opt")(gen_patching)
+cell("das", family="*", backend="transformer_lens_opt")(das)
+cell("attribution_patching", family="*", backend="transformer_lens_opt")(_autograd_unsupported)
+cell("jacobian_collect", family="*", backend="transformer_lens_opt")(_autograd_unsupported)

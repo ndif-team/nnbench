@@ -448,3 +448,25 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
 for _workload, _fn in (("logit_lens", logit_lens), ("steering", steering),
                        ("gen_steering", gen_steering), ("gen_capture", gen_capture)):
     cell(_workload, family="llama", backend="vllm_hook_async")(_fn)
+
+
+@cell("gen_patching", family="*", backend="vllm_hook")
+def gen_patching(be, model, units, **kwargs):
+    raise Unsupported("vLLM-Hook loads one fixed worker extension per engine (read-only hidden-state "
+                      "probe or static 1D last-token steer) and cannot transplant a [T, d] snapshot")
+
+
+@cell("das", family="*", backend="vllm_hook")
+def das(be, model, units, *, train=0, **kwargs):
+    if train:
+        raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Hook exposes "
+                          "no autograd backward pass")
+    raise Unsupported("vLLM-Hook's worker extensions capture hidden states or add a fixed 1D "
+                      "vector; rotated subspace interchange is not expressible")
+
+
+@cell("attribution_patching", family="*", backend="vllm_hook")
+@cell("jacobian_collect", family="*", backend="vllm_hook")
+def _autograd_unsupported(be, model, units, **kwargs):
+    raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Hook exposes "
+                      "read/steer worker extensions only, with no autograd backward pass")

@@ -473,3 +473,26 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
             raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}")
         rows.append(steps)
     return torch.stack(rows, dim=1)                                           # [new_tokens, B, d_model]
+
+
+@cell("gen_patching", family="*", backend="interp_engine")
+def gen_patching(be, model, units, **kwargs):
+    raise Unsupported("each SteeringSpec operation carries one 1D d_model vector rather than a "
+                      "[T, d_model] clean-prompt snapshot, so full-prompt prefill transplant "
+                      "into multi-step decoding is not expressible")
+
+
+@cell("das", family="*", backend="interp_engine")
+def das(be, model, units, *, train=0, **kwargs):
+    if train:
+        raise Unsupported("vLLM workers run under torch.inference_mode() and interp-engine exposes "
+                          "no backward pass to fit a subspace rotation")
+    raise Unsupported("SteeringSpec operations act on 1D directions rather than an arbitrary "
+                      "k-dimensional orthogonal subspace interchange matrix")
+
+
+@cell("attribution_patching", family="*", backend="interp_engine")
+@cell("jacobian_collect", family="*", backend="interp_engine")
+def _autograd_unsupported(be, model, units, **kwargs):
+    raise Unsupported("vLLM workers run under torch.inference_mode() and interp-engine exposes "
+                      "forward capture/steering RPCs only, with no autograd backward pass")

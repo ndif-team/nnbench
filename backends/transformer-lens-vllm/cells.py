@@ -360,3 +360,25 @@ def attention_pattern(be, model, units, *, layers="all"):
 def gen_capture(be, model, units, *, layer, new_tokens, export=True):
     raise Unsupported("the vLLM driver runs one forward per call (max_new_tokens=1 only) and the "
                       "bridge has no generate(); a read at every decode step is not expressible")
+
+
+@cell("gen_patching", family="*", backend="transformer_lens")
+def gen_patching(be, model, units, **kwargs):
+    raise Unsupported("the vLLM driver runs one forward per call (max_new_tokens=1 only) and the "
+                      "bridge has no multi-step generate() loop")
+
+
+@cell("das", family="*", backend="transformer_lens")
+def das(be, model, units, *, train=0, **kwargs):
+    if train:
+        raise Unsupported("vLLM workers run under torch.inference_mode() and VLLMDriver exposes "
+                          "forward interventions only, with no autograd backward pass")
+    raise Unsupported("VLLMDriver wire ops (add, suppress, set) overwrite whole vectors rather "
+                      "than performing in-worker k-dimensional rotated subspace interchange")
+
+
+@cell("attribution_patching", family="*", backend="transformer_lens")
+@cell("jacobian_collect", family="*", backend="transformer_lens")
+def _autograd_unsupported(be, model, units, **kwargs):
+    raise Unsupported("vLLM workers run under torch.inference_mode() and VLLMDriver exposes "
+                      "forward interventions only, with no autograd backward pass")

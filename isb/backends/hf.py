@@ -72,18 +72,24 @@ class HFBackend(Backend):
         return LanguageModel(repo, dispatch=True, attn_implementation=self.attn_implementation, **kw)
 
     def run(self, model, prompts, build, *, keep_dtype=False):
+        import torch
+
         prompts = self.many(prompts, "run")
-        with model.trace(prompts):                       # the prompts as one left-padded batch
-            saved = build(list(range(len(prompts)))).save()
+        with torch.no_grad():
+            with model.trace(prompts):                   # the prompts as one left-padded batch
+                saved = build(list(range(len(prompts)))).save()
         return saved.detach().cpu() if keep_dtype else saved.detach().float().cpu()
 
     def patch(self, model, clean_prompts, corrupted_prompts, capture, patch, *, keep_dtype=False):
+        import torch
+
         clean_prompts, corrupted_prompts = self.paired(clean_prompts, corrupted_prompts, "patch")
-        with model.trace(clean_prompts):                 # trace 1: snapshot the clean activations
-            ca = capture().save()
-        clean_act = ca.detach()                          # stays where the trace saved it
-        with model.trace(corrupted_prompts):             # trace 2: inject them, observe the batch
-            res = patch(clean_act).save()
+        with torch.no_grad():
+            with model.trace(clean_prompts):             # trace 1: snapshot the clean activations
+                ca = capture().save()
+            clean_act = ca.detach()                      # stays where the trace saved it
+            with model.trace(corrupted_prompts):         # trace 2: inject them, observe the batch
+                res = patch(clean_act).save()
         return res.detach().cpu() if keep_dtype else res.detach().float().cpu()
 
     def session(self, model, build):
@@ -93,10 +99,13 @@ class HFBackend(Backend):
         return out[0]
 
     def train_patch(self, model, source_prompts, base_prompts, capture, step):
+        import torch
+
         sources, bases = self.paired(source_prompts, base_prompts, "train_patch")
         rows = list(range(len(sources)))
-        with model.trace(sources):           # trace 1: source activations, no grad
-            s = capture().save()
+        with torch.no_grad():
+            with model.trace(sources):       # trace 1: source activations, no grad
+                s = capture().save()
         src = s.detach()
         with model.trace(bases):             # trace 2: intervened forward + backward on the loss
             loss = step(src, rows)
@@ -128,10 +137,11 @@ class HFBackend(Backend):
         scores = []
         for i, (clean_prompt, corrupt_prompt) in enumerate(pairs):
             clean = [None] * n          # index-assign into lists made outside the compiled body
-            with model.trace(clean_prompt):                  # pass 1: clean activations
-                a = acts_of(model)
-                for L in range(n):
-                    clean[L] = a[L].save()
+            with torch.no_grad():
+                with model.trace(clean_prompt):              # pass 1: clean activations
+                    a = acts_of(model)
+                    for L in range(n):
+                        clean[L] = a[L].save()
             corrupt, grads = [None] * n, [None] * n
             with model.trace(corrupt_prompt):                # pass 2: corrupt forward + backward
                 a = acts_of(model)
@@ -153,38 +163,44 @@ class HFBackend(Backend):
         """The units decode in one invoke; with `tokens`, a second, empty invoke reads the ids
         `generate` returns (`tracer.result`), where the read still runs after an unbounded loop
         (nnsight docs/usage/iteration.md, "When the step count is unknown")."""
+        import torch
+
         prompts = self.many(prompts, "generate")
         it = slice(0, new_tokens) if bounded else slice(None)
-        with model.generate(**greedy(new_tokens)) as tracer:
-            with tracer.invoke(prompts):
-                rows = list().save()
-                if build_step is not None:
-                    for step in tracer.iter[it]:
-                        rows.append(build_step(step))
-            if tokens:
-                with tracer.invoke():
-                    ids = tracer.result.save()
+        with torch.no_grad():
+            with model.generate(**greedy(new_tokens)) as tracer:
+                with tracer.invoke(prompts):
+                    rows = list().save()
+                    if build_step is not None:
+                        for step in tracer.iter[it]:
+                            rows.append(build_step(step))
+                if tokens:
+                    with tracer.invoke():
+                        ids = tracer.result.save()
         if tokens:
             return generated(ids, new_tokens)
         return self._steps(rows, new_tokens, "generation", keep_dtype)
 
     def generate_patch(self, model, source_prompts, base_prompts, capture, inject, build_step,
                        *, new_tokens, bounded=True, keep_dtype=False, tokens=False):
+        import torch
+
         sources, bases = self.paired(source_prompts, base_prompts, "generate_patch")
-        with model.trace(sources):                  # trace 1: snapshot the source activations
-            ca = capture().save()
-        clean_act = ca.detach()                     # stays where the trace saved it
         it = slice(0, new_tokens) if bounded else slice(None)
-        with model.generate(**greedy(new_tokens)) as tracer:
-            with tracer.invoke(bases):
-                rows = list().save()
-                inject(clean_act)                   # outside the loop: the first forward
-                if build_step is not None:
-                    for step in tracer.iter[it]:
-                        rows.append(build_step(step))
-            if tokens:
-                with tracer.invoke():
-                    ids = tracer.result.save()
+        with torch.no_grad():
+            with model.trace(sources):              # trace 1: snapshot the source activations
+                ca = capture().save()
+            clean_act = ca.detach()                 # stays where the trace saved it
+            with model.generate(**greedy(new_tokens)) as tracer:
+                with tracer.invoke(bases):
+                    rows = list().save()
+                    inject(clean_act)               # outside the loop: the first forward
+                    if build_step is not None:
+                        for step in tracer.iter[it]:
+                            rows.append(build_step(step))
+                if tokens:
+                    with tracer.invoke():
+                        ids = tracer.result.save()
         if tokens:
             return generated(ids, new_tokens)
         return self._steps(rows, new_tokens, "generate_patch", keep_dtype)

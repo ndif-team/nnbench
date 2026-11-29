@@ -228,8 +228,8 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
 
 
 from .cells import (  # noqa: E402
-    _generated_tokens, _in_order, activation_harvest, activation_patching, attention_pattern,
-    gen_capture, gen_patching, gen_steering, residual_readout, steering)
+    _autograd_unsupported, _generated_tokens, _in_order, activation_harvest, activation_patching,
+    attention_pattern, das, gen_capture, gen_patching, gen_steering, residual_readout, steering)
 
 # Steering is cells.py's: SteeringVectors where they express the strength, a Hook for the mean
 # norm (`_steer_args`).
@@ -242,3 +242,6 @@ cell("attention_pattern", family="llama", backend="vllm_lens_opt")(attention_pat
 cell("residual_readout", family="llama", backend="vllm_lens_opt")(residual_readout)
 cell("activation_harvest", family="llama", backend="vllm_lens_opt")(activation_harvest)
 cell("gen_capture", family="llama", backend="vllm_lens_opt")(gen_capture)
+cell("das", family="*", backend="vllm_lens_opt")(das)
+cell("attribution_patching", family="*", backend="vllm_lens_opt")(_autograd_unsupported)
+cell("jacobian_collect", family="*", backend="vllm_lens_opt")(_autograd_unsupported)

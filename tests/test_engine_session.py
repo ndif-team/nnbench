@@ -500,3 +500,17 @@ def test_phase_profiler_session_shares_single_model_load(tmp_path, monkeypatch):
     p1 = json.loads((s_out / "1" / "phase_profile.json").read_text())
     assert p0["case"] == "pp-0" and "interactive|row" in p0["rows"]
     assert p1["case"] == "pp-1" and "interactive|row" in p1["rows"]
+
+
+def test_between_calls_restores_grad_enabled_and_hf_methods_guard_no_grad():
+    """Regression test: greenlet switches inside `with torch.no_grad():` on HF generate/patch
+    previously flipped thread-local grad_enabled=False for subsequent gradient experiments."""
+    from isb.backends.hf import HFBackend
+
+    be = HFBackend()
+    torch.set_grad_enabled(False)
+    try:
+        be.between_calls(object())
+        assert torch.is_grad_enabled() is True
+    finally:
+        torch.set_grad_enabled(True)
