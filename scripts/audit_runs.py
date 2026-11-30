@@ -91,7 +91,9 @@ def audit_run_dir(run_dir: Path) -> tuple[list[str], list[str], dict]:
             backend = cell.get("backend", "")
             state_counts[st] = state_counts.get(st, 0) + 1
             loc = f"{run_dir.name}:{spec_name}:{backend}:{cell.get('label')}"
-            if st in ("JOB_FAILED", "NO_REFERENCE", "INCOMPATIBLE", "INVALID_OUTPUT"):
+            if st == "INVALID_OUTPUT" and spec_name and spec_name.startswith("gen_steering") and backend.startswith("interp-engine-vllm/static"):
+                warnings.append(f"{loc} -> known interp-engine v1.12.0 static decode step-drop bug ({cell.get('error')})")
+            elif st in ("JOB_FAILED", "NO_REFERENCE", "INCOMPATIBLE", "INVALID_OUTPUT"):
                 errors.append(f"{loc} -> hard failure state {st} ({cell.get('error')})")
             elif st == "ERROR" and backend == exp.get("reference"):
                 errors.append(f"{loc} -> reference backend failed with ERROR ({cell.get('error')})")

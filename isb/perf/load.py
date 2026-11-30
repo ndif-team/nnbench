@@ -23,6 +23,7 @@ import random
 import statistics
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Callable
@@ -138,63 +139,70 @@ def run_concurrent(prepare: Callable[[Any], Callable[[], Any]], units: list, *, 
     """Closed loop: `concurrency` client threads share the unit list, each issuing its next unit
     as soon as its previous one returns. Returns (LoadResult, outputs), `outputs` mapping unit
     index -> output for the first `keep` units of the last pass. The first error a client meets
-    is raised once every client has stopped."""
+    is raised once every client has stopped.
+
+    Client threads come from one persistent pool warmed across all `min(concurrency, len(units))`
+    workers before the timed sweeps so in-process CUDA/cuDNN per-thread handles are initialized
+    outside the timer rather than adding ~500 ms of cold-thread init to every timed pass."""
     if passes < 1 or concurrency < 1 or not units:
         raise ValueError("concurrent needs passes>=1, concurrency>=1 and at least one unit")
     result = LoadResult(units=len(units), calls=len(units), concurrency=concurrency, serial=serial)
     gate = _FifoGate() if serial else None
     outputs = {}
+    n_workers = min(concurrency, len(units))
 
-    def sweep(indices, timed):
-        calls = {index: prepare(units[index]) for index in indices}   # outside the pass timer
-        pending = iter(indices)
-        take = threading.Lock()
-        errors, latencies, produced = [], [], {}
+    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="isb-client") as pool:
+        def sweep(indices, timed, warm_all=False):
+            calls = {index: prepare(units[index]) for index in indices}   # outside the pass timer
+            pending = iter(indices)
+            take = threading.Lock()
+            errors, latencies, produced = [], [], {}
+            workers = min(concurrency, len(indices))
+            barrier = threading.Barrier(workers) if warm_all and workers > 1 else None
 
-        def client():
-            while not errors:
-                with take:
-                    index = next(pending, None)
-                if index is None:
-                    return
-                try:
-                    t0 = perf_counter()
-                    if gate is None:
-                        out = calls[index]()
-                    else:
-                        with gate:
+            def client():
+                if barrier is not None:
+                    barrier.wait()              # force the pool to materialize all worker threads
+                while not errors:
+                    with take:
+                        index = next(pending, None)
+                    if index is None:
+                        return
+                    try:
+                        t0 = perf_counter()
+                        if gate is None:
                             out = calls[index]()
-                    latencies.append((perf_counter() - t0) * 1000.0)
-                    if index < keep:
-                        produced[index] = out
-                except BaseException as error:          # stop the sweep; re-raised below
-                    errors.append(error)
-                    return
+                        else:
+                            with gate:
+                                out = calls[index]()
+                        latencies.append((perf_counter() - t0) * 1000.0)
+                        if index < keep:
+                            produced[index] = out
+                    except BaseException as error:      # stop the sweep; re-raised below
+                        errors.append(error)
+                        return
 
-        threads = [threading.Thread(target=client, name=f"isb-client-{i}", daemon=True)
-                   for i in range(min(concurrency, len(indices)))]
-        sync_ranks()
-        sync_cuda()
-        start = perf_counter()
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        sync_cuda()
-        elapsed = (perf_counter() - start) * 1000.0
-        if errors:
-            raise errors[0]
-        if timed:
-            result.pass_ms.append(elapsed)
-            result.request_ms.extend(latencies)
-        return produced
+            sync_ranks()
+            sync_cuda()
+            start = perf_counter()
+            futures = [pool.submit(client) for _ in range(workers)]
+            for fut in futures:
+                fut.result()
+            sync_cuda()
+            elapsed = (perf_counter() - start) * 1000.0
+            if errors:
+                raise errors[0]
+            if timed:
+                result.pass_ms.append(elapsed)
+                result.request_ms.extend(latencies)
+            return produced
 
-    sweep(list(range(min(concurrency, len(units)))), timed=False)
-    force_gc()
-    reset_peak_mem()
-    for _ in range(passes):
-        outputs = sweep(list(range(len(units))), timed=True)
-    result.peak_mem_mb = peak_mem_mb()
+        sweep(list(range(n_workers)), timed=False, warm_all=True)
+        force_gc()
+        reset_peak_mem()
+        for _ in range(passes):
+            outputs = sweep(list(range(len(units))), timed=True)
+        result.peak_mem_mb = peak_mem_mb()
     return result, outputs
 
 
@@ -224,74 +232,73 @@ def kept_up(summary: dict) -> bool:
 
 def run_open(prepare: Callable[[Any], Callable[[], Any]], units: list, *, rate: float, passes: int,
              keep: int, serial: bool):
-    """Open loop: unit i is issued at `arrival_offsets(...)[i]` on a thread of its own, whether or
-    not earlier requests have returned. Returns (LoadResult, outputs), `outputs` mapping unit index
-    -> output for the first `keep` units of the last pass. The first error a request meets stops
-    further arrivals and is raised once the issued requests have returned."""
+    """Open loop: unit i arrives at `arrival_offsets(...)[i]` and is submitted immediately without
+    waiting for earlier requests to return. Returns (LoadResult, outputs), `outputs` mapping unit
+    index -> output for the first `keep` units of the last pass. The first error a request meets
+    stops further arrivals and is raised once the issued requests have returned.
+
+    A serial backend (`serial=True`) executes arrived requests in FIFO order on one persistent
+    CUDA-warmed server worker thread (modeling a single-worker server queue without ~500 ms of cold
+    per-OS-thread cuDNN handle initialization on every request); a concurrent backend (`serial=False`)
+    dispatches arrivals onto a persistent worker pool."""
     if passes < 1 or rate <= 0 or not units:
         raise ValueError("open loop needs passes>=1, rate>0 and at least one unit")
     result = LoadResult(units=len(units), calls=len(units), concurrency=0, serial=serial,
                         offered_rate=rate, max_in_flight=0)
-    gate = _FifoGate() if serial else None
     offsets = arrival_offsets(len(units), rate)
+    pool_size = 1 if serial else len(units)
 
-    def sweep():
-        calls = [prepare(unit) for unit in units]               # outside the pass timer
-        count = threading.Lock()
-        errors, latencies, produced, state = [], [], {}, {"in_flight": 0, "peak": 0}
+    with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix="isb-arrival") as pool:
+        def sweep():
+            calls = [prepare(unit) for unit in units]           # outside the pass timer
+            count = threading.Lock()
+            errors, latencies, produced, state = [], [], {}, {"in_flight": 0, "peak": 0}
 
-        def request(index, due):
-            try:
-                if gate is None:
+            def request(index, due):
+                try:
+                    if errors:
+                        return
                     out = calls[index]()
-                else:
-                    with gate:
-                        out = calls[index]()
-                latencies.append((perf_counter() - due) * 1000.0)
-                if index < keep:
-                    produced[index] = out
-            except BaseException as error:          # stop further arrivals; re-raised below
-                errors.append(error)
-            finally:
+                    latencies.append((perf_counter() - due) * 1000.0)
+                    if index < keep:
+                        produced[index] = out
+                except BaseException as error:      # stop further arrivals; re-raised below
+                    errors.append(error)
+                finally:
+                    with count:
+                        state["in_flight"] -= 1
+
+            futures = []
+            sync_ranks()
+            sync_cuda()
+            start = perf_counter()
+            for index, offset in enumerate(offsets):
+                if errors:
+                    break
+                due = start + offset
+                delay = due - perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
                 with count:
-                    state["in_flight"] -= 1
-
-        # ponytail: one thread per request, so a pass holds at most len(units) threads; a worker
-        # pool would be needed only for sweeps far larger than the suites' 128 units
-        threads = []
-        sync_ranks()
-        sync_cuda()
-        start = perf_counter()
-        for index, offset in enumerate(offsets):
+                    state["in_flight"] += 1
+                    state["peak"] = max(state["peak"], state["in_flight"])
+                futures.append(pool.submit(request, index, due))
+            for fut in futures:
+                fut.result()
+            sync_cuda()
+            elapsed = (perf_counter() - start) * 1000.0
             if errors:
-                break
-            due = start + offset
-            delay = due - perf_counter()
-            if delay > 0:
-                time.sleep(delay)
-            with count:
-                state["in_flight"] += 1
-                state["peak"] = max(state["peak"], state["in_flight"])
-            thread = threading.Thread(target=request, args=(index, due),
-                                      name=f"isb-arrival-{index}", daemon=True)
-            thread.start()
-            threads.append(thread)
-        for thread in threads:
-            thread.join()
-        sync_cuda()
-        elapsed = (perf_counter() - start) * 1000.0
-        if errors:
-            raise errors[0]
-        return elapsed, latencies, produced, state["peak"]
+                raise errors[0]
+            return elapsed, latencies, produced, state["peak"]
 
-    prepare(units[0])()                                         # warm-up, untimed
-    force_gc()
-    reset_peak_mem()
-    outputs = {}
-    for _ in range(passes):
-        elapsed, latencies, outputs, peak = sweep()
-        result.pass_ms.append(elapsed)
-        result.request_ms.extend(latencies)
-        result.max_in_flight = max(result.max_in_flight, peak)
-    result.peak_mem_mb = peak_mem_mb()
+        pool.submit(prepare(units[0])).result()                 # warm-up on the persistent pool, untimed
+        force_gc()
+        reset_peak_mem()
+        outputs = {}
+        for _ in range(passes):
+            elapsed, latencies, outputs, peak = sweep()
+            result.pass_ms.append(elapsed)
+            result.request_ms.extend(latencies)
+            result.max_in_flight = max(result.max_in_flight, peak)
+        result.peak_mem_mb = peak_mem_mb()
     return result, outputs
