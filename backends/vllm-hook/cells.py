@@ -53,7 +53,7 @@ from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.data import locate
 
-from .backend import MIA, QK, READ, AsyncHook
+from .backend import MIA, QK, READ, AsyncHook, wait_disk_artifact
 
 ONE_ENGINE = ("an engine carries one worker extension (HookLLM worker_name), so reading the stream "
               "(probe_hidden_states) and writing it (steer_hook_act) cannot share an engine")
@@ -144,21 +144,20 @@ def _capture(model, prompts, layers, mode, new_tokens=1):
         return model.llm.capture(prompts, [i + 1 for i in layers], mode, new_tokens)
     if MIA:
         return _capture_mia(model, prompts, layers, mode, new_tokens)
-    params = (SamplingParams(max_tokens=new_tokens, min_tokens=new_tokens, temperature=0.0, top_p=1.0,
-                             extra_args={"hooks_on": "both"}) if new_tokens > 1
-              else SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0))
+    extra = {"output_hidden_states": [i + 1 for i in layers], "hs_mode": mode}
+    if new_tokens > 1:
+        extra["hooks_on"] = "both"
+    params = SamplingParams(max_tokens=new_tokens,
+                            **({"min_tokens": new_tokens} if new_tokens > 1 else {}),
+                            temperature=0.0, top_p=1.0, extra_args=extra)
     llm = model.llm
-    llm._output_layers = [i + 1 for i in layers]          # the worker numbers layers from 1
-    previous, llm._hs_mode = llm._hs_mode, mode           # what load_config sets from a config file
-    try:
-        outs = llm.generate(list(prompts), params, save_to_disk=model.save_to_disk, use_tqdm=False)
-        if model.save_to_disk:
-            stats = llm.analyze(analyzer_spec={"reduce": "none"})   # reads this call's run_id
-            model.finished_runs.append(os.path.join(llm._hook_dir, llm._last_run_id))
-        else:
-            stats = llm.analyze(analyzer_spec={"reduce": "none"}, probes=outs[0].probes)
-    finally:
-        llm._hs_mode = previous
+    outs = llm.generate(list(prompts), params, save_to_disk=model.save_to_disk, use_tqdm=False)
+    if model.save_to_disk:
+        wait_disk_artifact(llm._hook_dir, llm._last_run_id, "hidden_states.json")
+        stats = llm.analyze(analyzer_spec={"reduce": "none"})   # reads this call's run_id
+        model.finished_runs.append(os.path.join(llm._hook_dir, llm._last_run_id))
+    else:
+        stats = llm.analyze(analyzer_spec={"reduce": "none"}, probes=outs[0].probes)
     return outs, stats["hidden_states"]
 
 
@@ -296,6 +295,7 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
         raise Unsupported("HookLLM.generate merges several requests' RPC probes onto outputs[0], "
                           "keeping each request's first pass (hook_llm.py, generate), so a batch's "
                           "decode passes are lost; disk storage and the AsyncLLM path keep them")
+    layer = layer % model.n_layers
     _, by_layer = _capture(model, units, [layer], "last_token", new_tokens)
     captured = by_layer[f"model.layers.{layer}"]
     passes = captured.unbind(0) if isinstance(captured, torch.Tensor) else captured
@@ -431,6 +431,7 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
                         **({"run_id": run_id} if MIA and model.save_to_disk else {}))
     if model.save_to_disk:
         run_id = run_id or llm._last_run_id
+        wait_disk_artifact(model.hook_dir, run_id, "qk.json")
         weights = llm.analyzer.compute_attention_from_qk(run_id=run_id)
         model.finished_runs.append(os.path.join(model.hook_dir, run_id))
     else:

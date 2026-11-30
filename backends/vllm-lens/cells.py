@@ -36,6 +36,8 @@ from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
 from isb.data import locate
 
+from .backend import clear_persistent_hooks
+
 # The hook closures travel to the engine-core process by value; this module is not on its path.
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 
@@ -80,6 +82,8 @@ def _hooked(model, prompts, fns, layers, *, max_tokens=1, extra=None):
     and keeps each request's results apart (`_hook_contexts`, keyed by request)."""
     from vllm import SamplingParams
     from vllm_lens import Hook
+
+    clear_persistent_hooks(model)
 
     def params(fn):
         return SamplingParams(max_tokens=max_tokens, min_tokens=max_tokens, **_GREEDY, extra_args={
@@ -205,18 +209,20 @@ def logit_lens(be, model, units, *, layers="all", check=False):
     fp32, `[n_layers, B, vocab]`, and also checks each request collected one row per layer."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
+    hooked = sorted(set(idx))
 
     def lens(ctx, h):
         if _rank0():
             _append(ctx, "rows", _readout(ctx, h) if check
                     else _unembed(ctx, h[-1:]).argmax(-1, keepdim=True).cpu())
 
-    saved = _hooked(model, units, [lens] * len(units), idx)
-    expected = len(idx) if check else None
-    return torch.stack([torch.cat(_rows(s, expected)) for s in saved], dim=1)
+    saved = _hooked(model, units, [lens] * len(units), hooked)
+    expected = len(hooked) if check else None
+    stacked = torch.stack([torch.cat(_rows(s, expected)) for s in saved], dim=1)
+    return _in_order(stacked, hooked, idx)
 
 
-def _generated_tokens(model, prompts, extra=None, *, new_tokens=1):
+def _generated_tokens(model, prompts, extra=None, *, new_tokens=1, keep_persistent=False):
     """Each prompt's `new_tokens` greedy tokens among the non-stop tokens (`min_tokens`, as the
     plain request), `[B, new_tokens]` int64, read off vLLM's request outputs in prompt order
     (`outputs[0].token_ids`), as the README runs a steered or hooked generation. `extra` is the
@@ -224,6 +230,9 @@ def _generated_tokens(model, prompts, extra=None, *, new_tokens=1):
     dict is copied, since the plugin pops the steer and the hooks off it
     (`vllm_lens/_activations_plugin.py`, `_prepare_offline_params`)."""
     from vllm import SamplingParams
+
+    if not keep_persistent:
+        clear_persistent_hooks(model)
 
     def params(args):
         return SamplingParams(max_tokens=new_tokens, min_tokens=new_tokens, **_GREEDY,
@@ -311,6 +320,7 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
     `alpha=0` the plain request. A timed call returns the generated tokens, `[new_tokens, B, 1]`; a
     check call carries the same steer and reads each step's next-token logits at the last layer,
     `[new_tokens, B, vocab]`."""
+    layer = layer % model.n_layers
     last = model.n_layers - 1
     scale = "token_norm" if scale_by == "token_norm" else "mean_norm"
     steer = _steer_args(be, model, units, [layer], target, alpha, scale) if alpha != 0 else None
@@ -334,6 +344,7 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
     and checks every request took the transplant."""
     from vllm import SamplingParams
 
+    layer = layer % model.n_layers
     clean_prompts = [unit[0] for unit in units]
     corrupt_prompts = [unit[1] for unit in units]
     last = model.n_layers - 1
@@ -402,6 +413,7 @@ def gen_patching(be, model, units, *, layer=9, new_tokens=8, patch=True, check=F
     took the transplant."""
     from vllm import SamplingParams
 
+    layer = layer % model.n_layers
     corrupt_prompts = [unit[1] for unit in units]
     last = model.n_layers - 1
     cleans = [None] * len(units)
@@ -476,17 +488,17 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     """The J-lens readout in the form of vLLM-Lens's jacobian-lens example
     (examples/jacobian_lens.py, `run_jlens`): a Hook on the read layers whose closure carries the
     transport maps to the worker, applies them to the summed stream (hidden + residual after the
-    layer), and projects through the final norm and the unembedding there. The maps travel with
-    every request (`_prepare_offline_params` pickles each request's hooks), as the example sends
-    them; the plugin's persistent hooks (`LLM.register_hooks`) would instead keep a hook on the
-    worker for every later request. Output `[n_layers, B, vocab]` in the engine's dtype; a check
-    call also checks each request collected one row per read layer."""
+    layer), and projects through the final norm and the unembedding there. Prompts that resolve to
+    the same readout index (`position='last'` -> `-1`) share one closure object so `_hooked`
+    cloudpickles `maps` once per batch instead of once per prompt. Output `[n_layers, B, vocab]`
+    in the engine's dtype; a check call also checks each request collected one row per read layer."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     hooked = sorted(set(idx))                         # the order the hook fires and appends in
     maps = _transport(model, transport, hooked)
-    fns = [_jlens_fn(maps, hooked, locate(model.tokenizer, unit, position)) for unit in units]
-    saved = _hooked(model, units, fns, hooked)
+    positions = [locate(model.tokenizer, unit, position) for unit in units]
+    by_pos = {pos: _jlens_fn(maps, hooked, pos) for pos in set(positions)}
+    saved = _hooked(model, units, [by_pos[pos] for pos in positions], hooked)
     expected = len(hooked) if check else None
     stacked = torch.stack([torch.cat(_rows(s, expected)) for s in saved], dim=1)
     return _in_order(stacked, hooked, idx)                                      # [n_layers, B, vocab]
@@ -539,6 +551,7 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
     from vllm import SamplingParams
     from vllm_lens.attention import attention_patterns
 
+    clear_persistent_hooks(model)
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     params = SamplingParams(max_tokens=1, min_tokens=1, **_GREEDY,
@@ -556,6 +569,7 @@ def _captured(model, prompts, layers, max_tokens, export):
     (returned stacked in ascending layer order, `_worker_ext.py`, `_build_payload`)."""
     from vllm import SamplingParams
 
+    clear_persistent_hooks(model)
     extra = {"output_residual_stream": sorted(set(layers))} if export else None
     params = SamplingParams(max_tokens=max_tokens, min_tokens=max_tokens, **_GREEDY, extra_args=extra)
     return model.llm.generate(list(prompts), params, use_tqdm=False)
@@ -588,7 +602,7 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False
     n_prompt + n_gen - 1 positions (`_finalize_offline_outputs`). The rows from the last prompt
     token on are the newest position of each step, the rows the nnsight cell reads; a check call
     also checks each request has `new_tokens` of them."""
-    outs = _captured(model, units, [layer], new_tokens, export)
+    outs = _captured(model, units, [layer % model.n_layers], new_tokens, export)
     rows = []
     for out in outs:
         steps = (out.activations["residual_stream"][0][len(out.prompt_token_ids) - 1:] if export

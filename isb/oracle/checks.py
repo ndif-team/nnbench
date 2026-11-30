@@ -127,6 +127,39 @@ def tensors_match(timed, checked):
     return is_tensor_equivalent(metrics), metrics
 
 
+def generated_tensors_match(timed, checked):
+    """A timed multi-step raw read `[steps, B, d]` (e.g. `gen_capture`) against the check call's
+    `[steps, B, d]` for the same units: step 0 (the prefill row, before any greedy token is
+    sampled) must match across every unit, and per unit later steps are compared up to the first
+    step where separate batched runs diverge on a near-tie greedy token (cf. `generated_tokens_match`)."""
+    import torch
+
+    if timed.shape != checked.shape or timed.ndim < 3:
+        return tensors_match(timed, checked)
+    step0_ok, step0_metrics = tensors_match(timed[0], checked[0])
+    if not step0_ok:
+        return False, {**step0_metrics, "steps_matched": 0.0}
+    steps, units = checked.shape[0], checked.shape[1]
+    t_f, c_f = timed.float(), checked.float()
+    kept_c, kept_t = [c_f[0]], [t_f[0]]
+    matched_steps = torch.ones(units, dtype=torch.long)
+    alive = [True] * units
+    for s in range(1, steps):
+        for b in range(units):
+            if not alive[b]:
+                continue
+            ok, _ = tensors_match(t_f[s, b], c_f[s, b])
+            if ok:
+                kept_c.append(c_f[s, b:b + 1])
+                kept_t.append(t_f[s, b:b + 1])
+                matched_steps[b] += 1
+            else:
+                alive[b] = False
+    metrics = compare_tensors(torch.cat(kept_c, dim=0), torch.cat(kept_t, dim=0))
+    return is_tensor_equivalent(metrics), {
+        **metrics, "steps_matched": float(matched_steps.float().mean() / steps), "units": units}
+
+
 def probabilities_match(timed, checked):
     """Timed attention probabilities against the check call's log-probabilities: the timed values'
     log, a zero probability floored at its dtype's smallest normal so its log is finite, under the

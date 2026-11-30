@@ -54,6 +54,17 @@ STORAGE_ENV = ({"rpc": {}, "disk": {}} if MIA else
                                              "VLLM_HOOK_ASYNC_SAVE": "1"}})
 
 
+def wait_disk_artifact(hook_dir: str, run_id: str, meta_name: str = "hidden_states.json") -> None:
+    """Wait for `save_safetensors_atomic`'s metadata file (`*.json`, renamed after `*.safetensors`
+    in `_common.py`) under `disk-st-async`, avoiding a race where `load_and_merge_*_cache` sees
+    `*.safetensors` microsecond(s) before `*.json` lands."""
+    if (not MIA and os.environ.get("VLLM_HOOK_ASYNC_SAVE") == "1"
+            and os.environ.get("VLLM_HOOK_USE_SAFETENSORS") == "1"):
+        from vllm_hook_plugins.run_utils import _artifact_glob
+
+        _artifact_glob(hook_dir, run_id, meta_name, timeout=5.0)
+
+
 @dataclass
 class HookModel:
     llm: object                # vllm_hook_plugins.HookLLM, or mia.MiaLLM
@@ -227,6 +238,7 @@ class AsyncHook:
         by_layer = {}
         for out, request_id in zip(outs, ids):
             if self.save_to_disk:
+                wait_disk_artifact(self.hook_dir, request_id, "hidden_states.json")
                 stats = self.analyzer.analyze(analyzer_spec={"reduce": "none"}, run_id=request_id)
                 self.finished_runs.append(os.path.join(self.hook_dir, request_id))
             else:

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from importlib import metadata
 
 from isb.backends.base import Backend, prompts_of
+from isb.jobs.session import resolve_transformer_lens_options
 from isb.jobs.worker import merge_requirements, options
 from isb.runs import EngineConfig, RunConfig
 
@@ -87,7 +88,7 @@ class TransformerLensOptBackend(TransformerLensBackend):
 
 
 def create_backend(spec):
-    params = merge_requirements(spec.vllm_kwargs, options())
+    params = resolve_transformer_lens_options(merge_requirements(spec.vllm_kwargs, options()), spec)
     mode = params.pop("mode", "default")
     if mode not in ("default", "opt"):
         raise ValueError(f"mode must be default or opt, not {mode!r}")

@@ -94,14 +94,23 @@ def _last_rows(be, model, prompts, names, positions=None, intervene=None):
 
 def _weight(model, name):
     """A named weight via the driver's get_param, fetched once per loaded model. The unembedding
-    falls back to the tied embedding, in the driver's own order."""
+    reuses `driver._unembed` when probed at boot (`VLLMDriver.probe_logit_reconstruction`) or falls
+    back to `lm_head.weight` / `model.embed_tokens.weight`, always sliced to `[:vocab_size]` so
+    vLLM's 64-aligned vocab-pad tail columns never enter readouts (`driver.py`, `_reconstruct_logits`)."""
     if name not in model.weights:
         driver = model.bridge._driver
         if name == "unembedding":
-            weight = driver.get_param("lm_head.weight")
-            weight = weight if weight is not None else driver.get_param("model.embed_tokens.weight")
-        else:
-            weight = driver.get_param(name)
+            d_vocab = int(model.config.vocab_size)
+            cached = getattr(driver, "_unembed", None)
+            if cached is not None and cached[0] is not None:
+                weight = cached[0][:d_vocab]
+            else:
+                weight = driver.get_param("lm_head.weight")
+                weight = weight if weight is not None else driver.get_param("model.embed_tokens.weight")
+                weight = weight.float()[:d_vocab]
+            model.weights[name] = weight.float()
+            return model.weights[name]
+        weight = driver.get_param(name)
         model.weights[name] = weight.float()
     return model.weights[name]
 
@@ -240,7 +249,7 @@ def _patch_requests(be, model, units, layer, patch, positions):
         raise Unsupported("the eager batched path applies interventions to the whole tensor and "
                           "takes no 'pos' (driver.py, _validate_interventions; boot_vllm refuses "
                           "enable_position_interventions with enable_batching, source.py)")
-    name = f"blocks.{layer}.hook_out"
+    name = f"blocks.{layer % model.n_layers}.hook_out"
     requests = []
     for clean_prompt, corrupt_prompt in units:
         (_, cache), = _forward(be, model, [clean_prompt], [name], logits=False)
@@ -268,9 +277,9 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     applied to the captured block output before the final RMSNorm and the unembedding, all on the
     host in fp32 as the driver rebuilds its own logits."""
     n = model.n_layers
-    idx = list(range(n)) if layers == "all" else list(layers)
+    idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     positions = [locate(model.tokenizer, unit, position) for unit in units]
-    names = [f"blocks.{i % n}.hook_out" for i in idx]
+    names = [f"blocks.{i}.hook_out" for i in idx]
     rows = _last_rows(be, model, units, names, positions).float()
     rows = _transported(rows, _jlens_maps(model, transport, rows.shape[-1]), idx)
     return _lens_logits(model, rows)                                         # [n_layers, B, vocab]
@@ -322,7 +331,7 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
     output) at every position; `target="none"` sends no spec. A timed call returns each unit's
     greedy next token `[B, 1]`, a check call the next-token logits `[B, vocab]`, from the same
     requests."""
-    site = f"blocks.{layer}.{target}.hook_out"
+    site = f"blocks.{layer % model.n_layers}.{target}.hook_out"
     intervene = None if target == "none" else {site: {"op": "suppress"}}
     read = _final_logits if check else _next_token
     return read(be, model, units, intervene)
@@ -341,7 +350,7 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
     if not export:
         _forward(be, model, units, [], logits=False)
         return None
-    names = [f"blocks.{i}.hook_out" for i in ([layer] if layers is None else layers)]
+    names = [f"blocks.{i % model.n_layers}.hook_out" for i in ([layer] if layers is None else layers)]
     caches = [cache for _, cache in _forward(be, model, units, names, logits=False)]
     reads = [torch.cat([cache[name] for cache in caches]) for name in names]
     return reads[0] if layers is None else torch.stack(reads)

@@ -89,9 +89,9 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     """The captured block output at each prompt's readout position (`locate`), each layer's
     transport applied on the GPU in fp32, then the final RMSNorm and the unembedding there."""
     n = model.n_layers
-    idx = list(range(n)) if layers == "all" else list(layers)
+    idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     positions = [locate(model.tokenizer, unit, position) for unit in units]
-    rows = _last_rows(be, model, units, [f"blocks.{i % n}.hook_out" for i in idx], positions)
+    rows = _last_rows(be, model, units, [f"blocks.{i}.hook_out" for i in idx], positions)
     rows = rows.to(model.device, torch.float32)
     rows = _transported(rows, _jlens_maps(model, transport, rows.shape[-1], model.device), idx)
     return _project(model, rows)                                             # [n_layers, B, vocab]
@@ -146,7 +146,7 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
     """`suppress` on `blocks.{layer}.{target}.hook_out`, as the general cell sends it; no spec at
     `target="none"`. A timed call returns the token each request generated, `[B, 1]`
     (`_next_tokens`); a check call returns the next-token logits projected on the GPU, `[B, vocab]`."""
-    site = f"blocks.{layer}.{target}.hook_out"
+    site = f"blocks.{layer % model.n_layers}.{target}.hook_out"
     intervene = None if target == "none" else {site: {"op": "suppress"}}
     read = _final_logits if check else _next_tokens
     return read(be, model, units, intervene)

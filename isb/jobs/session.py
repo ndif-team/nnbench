@@ -78,6 +78,39 @@ def spec_taps(spec):
     return []
 
 
+def spec_position_interventions(spec) -> bool:
+    """Whether `spec` needs TransformerLens vLLM per-position (`pos`) intervention buffers."""
+    if spec.methodology != "activation_patching":
+        return False
+    params = [t.params for t in spec.tasks] + [spec.baseline.params]
+    if spec.effect is not None:
+        params += [spec.effect.baseline_params, spec.effect.perturbed_params]
+    return any(p.get("patch", True) and p.get("positions", "all") == "last" for p in params)
+
+
+def resolve_transformer_lens_options(params: dict, spec) -> dict:
+    """Resolve `enable_position_interventions: 'auto'` on `transformer-lens-vllm` configs.
+
+    In transformer-lens 4.0.0, `enable_position_interventions` defaults to `False` (`(width,)`
+    broadcast affine buffers). Only `activation_patching(positions='last')` needs `(max_n, width)`
+    buffers (`True`); keeping `False` everywhere else avoids the 2048x buffer allocation and
+    per-forward memset tax, and lets TP>=2 configs run at full `gpu_memory_utilization=0.85`
+    outside per-position patching.
+    """
+    if params.get("enable_position_interventions") != "auto":
+        return dict(params)
+    per_pos = spec_position_interventions(spec)
+    resolved = {**params, "enable_position_interventions": per_pos}
+    if per_pos:
+        tp = int(resolved.get("tensor_parallel_size", 1))
+        if tp >= 4:
+            resolved["gpu_memory_utilization"] = min(resolved.get("gpu_memory_utilization", 0.85), 0.55)
+            resolved.setdefault("max_model_len", 4096)
+        elif tp >= 2:
+            resolved["gpu_memory_utilization"] = min(resolved.get("gpu_memory_utilization", 0.85), 0.70)
+    return resolved
+
+
 def engine_signature(chosen: Config, spec, *, share: bool = True) -> tuple:
     """Hashable identity of the loaded engine `(chosen, spec)` builds on `load(spec.repo)`."""
     if not share:
@@ -93,6 +126,8 @@ def engine_signature(chosen: Config, spec, *, share: bool = True) -> tuple:
                     and merged.get("mode") == "opt"
                     and merged.get("taps") == "auto"):
                 merged = {**merged, "taps": list(spec_taps(spec))}
+            elif chosen.system == "transformer-lens-vllm":
+                merged = resolve_transformer_lens_options(merged, spec)
             elif chosen.system == "vllm-lens":
                 # 1.3.0 installs sticky Q/K hooks on the first attention_pattern call.
                 extra["qk_hooks"] = spec.methodology == "attention_pattern"

@@ -103,15 +103,18 @@ def _final_logits(model, ids, specs=None):
 
 @cell("logit_lens", family="llama", backend="interp_engine")
 def logit_lens(be, model, units, *, layers="all", check=False):
-    """Each layer's `resid_post` at every prompt's last token through `decode_residuals` (vLLM's
-    final norm and unembedding in the worker), which hands the logits to the client: a timed
-    call returns each layer's top-1 token id `[n_layers, B, 1]`, a check call the logits in fp32,
-    `[n_layers, B, vocab]`."""
+    """Each layer's `resid_post` at every prompt's last token decoded in the worker: a timed call
+    uses `decode_residuals_topk(..., top_n=1)` so only `[n_layers, B, 1]` top-1 token ids cross
+    `collective_rpc` (`vllm_backend.py`, `decode_residuals_topk`), while a check call returns the
+    full `[n_layers, B, vocab]` logits in fp32 via `decode_residuals`."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     rows = _rows(model, _ids(model, units), idx)                               # [n_layers, B, d]
-    logits = model.engine.decode_residuals(rows.reshape(-1, rows.shape[-1]))
-    return (logits.float() if check else logits.argmax(-1, keepdim=True)).reshape(len(idx), len(units), -1)
+    flat = rows.reshape(-1, rows.shape[-1])
+    if check:
+        return model.engine.decode_residuals(flat).float().reshape(len(idx), len(units), -1)
+    top_idx, _ = model.engine.runner.run(model.engine.model.decode_residuals_topk(flat, top_n=1))
+    return top_idx.reshape(len(idx), len(units), 1)
 
 
 def _jlens_maps(model, transport, d):
@@ -147,9 +150,9 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     `compute_logits` in the worker) once over every row. Returns the `[n_layers, B, vocab]` logits
     in the dtype the worker hands back, for both kinds of call."""
     n = model.n_layers
-    idx = list(range(n)) if layers == "all" else list(layers)
+    idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     positions = [locate(model.tokenizer, unit, position) for unit in units]
-    rows = _rows(model, _ids(model, units), [i % n for i in idx], positions)      # [n_layers, B, d]
+    rows = _rows(model, _ids(model, units), idx, positions)                    # [n_layers, B, d]
     maps = _jlens_maps(model, transport, rows.shape[-1])
     if isinstance(maps, Mapping):
         rows = torch.stack([block.float() @ maps[i].T for block, i in zip(rows, idx)])
@@ -329,8 +332,9 @@ def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="
     requests carry no steer. `token_norm` is the lens's norm-scaled steer (`_lens_steer`).
     `mean_norm` has no live form (AddSpec takes a fixed vector), so one request per prompt captures
     the unsteered stream's mean norm at `layer` and a second steers with it (`_mean_norm_specs`)."""
+    layer = layer % model.n_layers
     last = model.n_layers - 1
-    if alpha != 0 and layer % model.n_layers == last:
+    if alpha != 0 and layer == last:
         raise ValueError(f"steer layer {layer} is the read-out layer; pick layer < {last}")
     ids = _ids(model, units)
     if alpha == 0:
@@ -352,6 +356,7 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
     prompt: a timed call returns the generated tokens `[new_tokens, B, 1]`, a check call each
     step's next-token logits `[new_tokens, B, vocab]`. At `alpha=0` the requests carry no steer
     whatever the scale. A strength from the mean norm is unsupported."""
+    layer = layer % model.n_layers
     ids = _ids(model, units)
     if alpha == 0:
         if check:
@@ -381,6 +386,7 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
     the same request."""
     from interp_engine import AddSpec, LayerSteeringSpec, SteeringSpec
 
+    layer = layer % model.n_layers
     clean_ids = _ids(model, [unit[0] for unit in units])
     corrupt_ids = _ids(model, [unit[1] for unit in units])
     if not patch:                                                    # the corrupt runs, unpatched
@@ -443,7 +449,7 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
     width = max(map(len, ids))
     tokens = torch.tensor([row + [0] * (width - len(row)) for row in ids])
     mask = (torch.arange(width) < torch.tensor([len(row) for row in ids])[:, None]).long()
-    points = [f"resid_post.{i}" for i in ([layer] if layers is None else layers)]
+    points = [f"resid_post.{i % model.n_layers}" for i in ([layer] if layers is None else layers)]
     cache = run_with_cache(model.engine.model, tokens, points, attention_mask=mask)
     valid = torch.cat([cache[point][b, :len(row)] for point in points
                        for b, row in enumerate(ids)])            # [n_points * tokens, d_model]
@@ -463,7 +469,7 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
         return _steps_first(_next_tokens(model, ids, max_tokens=new_tokens))
     from interp_engine import to_address
 
-    point = f"resid_post.{layer}"
+    point = f"resid_post.{layer % model.n_layers}"
     results = _gather(model, [engine.capture_generation(row, [point], max_tokens=new_tokens,
                                                         temperature=0.0) for row in ids])
     rows = []

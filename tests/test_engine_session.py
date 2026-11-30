@@ -514,3 +514,135 @@ def test_between_calls_restores_grad_enabled_and_hf_methods_guard_no_grad():
         assert torch.is_grad_enabled() is True
     finally:
         torch.set_grad_enabled(True)
+
+
+def test_transformer_lens_auto_position_interventions_and_unembedding_slice(tmp_path):
+    """`enable_position_interventions: auto` stays False at 0.85 util outside `positions='last'`
+    and isolates `activation_patching(positions='last')` into its own session."""
+    from isb.jobs import entry, layout
+
+    s_lens = CellConfig("s1", "logit_lens", "llama", "repo",
+                        [ExecutionRegime("interactive", ["u1"])],
+                        [TaskSpec("r1", {"layers": (0,)})], BaselineSpec({}), warmup=0, n_trials=1)
+    s_steer = CellConfig("s2", "steering", "llama", "repo",
+                         [ExecutionRegime("interactive", ["u1"])],
+                         [TaskSpec("r1", {"layer": 0, "alpha": 1.0})],
+                         BaselineSpec({"layer": 0, "alpha": 0.0}), warmup=0, n_trials=1)
+    s_patch_all = CellConfig("s3", "activation_patching", "llama", "repo",
+                             [ExecutionRegime("interactive", [("c1", "x1")])],
+                             [TaskSpec("r1", {"layer": 0, "patch": True, "positions": "all"})],
+                             BaselineSpec({"layer": 0, "patch": False}), warmup=0, n_trials=1)
+    s_patch_last = CellConfig("s4", "activation_patching", "llama", "repo",
+                              [ExecutionRegime("interactive", [("c1", "x1")])],
+                              [TaskSpec("r1", {"layer": 0, "patch": True, "positions": "last"})],
+                              BaselineSpec({"layer": 0, "patch": False}), warmup=0, n_trials=1)
+
+    for cfg_name, exp_tp_util in (("transformer-lens-vllm/opt", 0.85),
+                                  ("transformer-lens-vllm/opt/tp2", 0.70),
+                                  ("transformer-lens-vllm/opt/tp4", 0.55)):
+        cfg = layout.config(cfg_name)
+        r_lens = session.resolve_transformer_lens_options(cfg.options, s_lens)
+        r_last = session.resolve_transformer_lens_options(cfg.options, s_patch_last)
+        assert r_lens["enable_position_interventions"] is False
+        assert r_lens["gpu_memory_utilization"] == 0.85
+        assert "max_model_len" not in r_lens
+        assert r_last["enable_position_interventions"] is True
+        assert r_last["gpu_memory_utilization"] == exp_tp_util
+
+    jobs = [(tmp_path / f"tl-{i}", contract.prepare(s, tmp_path / f"tl-{i}"), s)
+            for i, s in enumerate((s_lens, s_steer, s_patch_all, s_patch_last))]
+    plans = session.plan_sessions(jobs, ["transformer-lens-vllm/opt"])
+    assert sorted(len(p.items) for p in plans) == [1, 3]
+
+    # Verify `_weight(model, "unembedding")` slices padded vocab columns (`[:vocab_size]`).
+    import importlib
+
+    monkeypatch_cells = dict(registry.CELLS)
+    try:
+        tl_cells = importlib.import_module("backends.transformer-lens-vllm.cells")
+    finally:
+        registry.CELLS.clear()
+        registry.CELLS.update(monkeypatch_cells)
+    padded = torch.randn(136, 16, dtype=torch.bfloat16)  # e.g. vocab_size=100 padded to 136
+    m_fallback = SimpleNamespace(
+        weights={}, config=SimpleNamespace(vocab_size=100),
+        bridge=SimpleNamespace(_driver=SimpleNamespace(
+            _unembed=None, get_param=lambda name: padded if name == "lm_head.weight" else None)))
+    assert tl_cells._weight(m_fallback, "unembedding").shape == (100, 16)
+
+    cached_w = torch.randn(128, 16, dtype=torch.float32)
+    m_cached = SimpleNamespace(
+        weights={}, config=SimpleNamespace(vocab_size=100),
+        bridge=SimpleNamespace(_driver=SimpleNamespace(
+            _unembed=(cached_w, None),
+            get_param=lambda name: (_ for _ in ()).throw(AssertionError("should use _unembed")))))
+    assert tl_cells._weight(m_cached, "unembedding").shape == (100, 16)
+
+
+def test_interp_engine_timed_logit_lens_uses_worker_topk(monkeypatch):
+    """Timed `logit_lens` (`check=False`) calls `decode_residuals_topk(..., top_n=1)` rather than
+    shipping `[L*B, vocab]` logits over `decode_residuals`."""
+    import importlib
+    from importlib import metadata as _meta
+
+    orig_ver = _meta.version
+    monkeypatch.setattr(_meta, "version",
+                        lambda dist: "1.12.0" if dist == "interp-engine" else orig_ver(dist))
+    monkeypatch.setattr(registry, "CELLS", dict(registry.CELLS))
+    ie_cells = importlib.import_module("backends.interp-engine-vllm.cells")
+    calls = []
+
+    class FakeVLLMModel:
+        async def capture(self, row, points, steering_spec=None, rows=None):
+            return {p: torch.randn(len(row), 8) for p in points}
+
+        async def decode_residuals_topk(self, residuals, *, top_n):
+            calls.append(("topk", tuple(residuals.shape), top_n))
+            return torch.arange(residuals.shape[0], dtype=torch.int64).unsqueeze(1), torch.ones(residuals.shape[0], 1)
+
+    class FakeSync:
+        model = FakeVLLMModel()
+
+        class runner:
+            @staticmethod
+            def run(coro):
+                import asyncio
+                return asyncio.run(coro)
+
+        @staticmethod
+        def decode_residuals(residuals):
+            calls.append(("full", tuple(residuals.shape)))
+            return torch.randn(residuals.shape[0], 32)
+
+    monkeypatch.setitem(sys.modules, "interp_engine", SimpleNamespace(to_address=lambda p: p))
+    m = SimpleNamespace(
+        n_layers=4, config=SimpleNamespace(hidden_size=8),
+        tokenizer=lambda s: {"input_ids": [1, 2, 3]},
+        engine=FakeSync(), maps={}, directions={},
+    )
+    out_timed = ie_cells.logit_lens(None, m, ["a", "b"], layers=[-1, 1], check=False)
+    assert out_timed.shape == (2, 2, 1) and out_timed.dtype == torch.int64
+    assert calls == [("topk", (4, 8), 1)]
+
+    calls.clear()
+    out_check = ie_cells.logit_lens(None, m, ["a", "b"], layers=[-1, 1], check=True)
+    assert out_check.shape == (2, 2, 32) and out_check.dtype == torch.float32
+    assert calls == [("full", (4, 8))]
+
+
+def test_generated_tensors_match_requires_step0_and_handles_later_prefix_flip():
+    from isb.oracle.checks import generated_tensors_match
+
+    base = torch.randn(8, 16, 32)
+    timed = base.to(torch.bfloat16)
+    # Unit 10 flips a near-tie greedy token at step 4 and continues a different prefix on steps 4..7.
+    checked = base.clone()
+    checked[4:, 10, :] = torch.randn(4, 32)
+    ok, metrics = generated_tensors_match(timed, checked)
+    assert ok is True and 0.9 < metrics["steps_matched"] < 1.0
+
+    # Corrupting step 0 (before any token is sampled — e.g. live buffer overwrite) must fail!
+    bad_timed = timed.clone()
+    bad_timed[0, :, :] = -bad_timed[0, :, :]
+    ok_bad, _ = generated_tensors_match(bad_timed, checked)
+    assert ok_bad is False

@@ -27,6 +27,15 @@ class LensModel:
     directions: dict = field(default_factory=dict)   # token id -> unit unembedding row, fetched once
     transports: dict = field(default_factory=dict)   # J-lens transport spec -> maps, built once
     steers: dict = field(default_factory=dict)       # steering row -> the extra_args that steer it
+    persistent_key: object = None                    # active LLM.register_hooks key on vllm_lens_opt
+
+
+def clear_persistent_hooks(model) -> None:
+    """Remove any persistent hooks registered on `model.llm` (`LLM.register_hooks`) and drop
+    accumulated worker contexts."""
+    if model.persistent_key is not None and hasattr(model.llm, "clear_hooks"):
+        model.llm.clear_hooks()
+        model.persistent_key = None
 
 
 def _with_hooks(model):
@@ -65,14 +74,24 @@ class VLLMLensBackend(Backend):
                                      llm.llm_engine.model_config.dtype))
 
     def plain(self, model, units, *, new_tokens=1):
-        """A plain generate on the plugin's engine: no extra_args, so the layer hooks installed at
-        load find nothing to capture, steer or call."""
+        """A plain generate on the plugin's engine: no extra_args and no persistent hooks, so the
+        layer hooks installed at load find nothing to capture, steer or call."""
         from vllm import SamplingParams
 
+        clear_persistent_hooks(model)
         model.llm.generate(prompts_of(units),
                            SamplingParams(max_tokens=new_tokens, min_tokens=new_tokens,
                                           temperature=0.0, top_p=1.0),
                            use_tqdm=False)
+
+    def between_calls(self, model) -> None:
+        super().between_calls(model)
+        if model.persistent_key is not None and hasattr(model.llm, "collective_rpc"):
+            model.llm.collective_rpc("clear_persistent_hook_results")
+
+    def reset_experiment(self, model) -> None:
+        clear_persistent_hooks(model)
+        super().reset_experiment(model)
 
     def collective_rpc(self, model, method, args=()):
         """Through the plugin's `vllm.LLM`, whose `collective_rpc` is vLLM's own (vLLM 0.19.1
@@ -80,6 +99,7 @@ class VLLMLensBackend(Backend):
         return model.llm.collective_rpc(method, args=args)
 
     def teardown(self, model) -> None:
+        clear_persistent_hooks(model)
         model.llm.llm_engine.engine_core.shutdown()
 
 
