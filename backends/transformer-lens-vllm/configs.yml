@@ -22,4 +22,4 @@ configs:
   tp2: {image: default, options: {<<: *base, tensor_parallel_size: 2}, gpus: 2}
   tp4: {image: default, options: {<<: *base, tensor_parallel_size: 4}, gpus: 4}
   opt/tp2: {image: default, options: {<<: *base, mode: opt, tensor_parallel_size: 2}, gpus: 2}
-  opt/tp4: {image: default, options: {<<: *base, mode: opt, tensor_parallel_size: 4}, gpus: 4}
+  opt/tp4: {image: default, options: {<<: *base, mode: opt, gpu_memory_utilization: 0.70, tensor_parallel_size: 4}, gpus: 4}
