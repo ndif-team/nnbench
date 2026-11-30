@@ -21,10 +21,12 @@ class VLLMSyncBackend(VLLMBackend):
     def __init__(self, dtype: str | None = None, trust_remote_code: bool = False,
                  max_model_len: int | None = None, tokenizer: str | None = None,
                  enable_prefix_caching: bool | None = None,
-                 gpu_memory_utilization: float = 0.2, tensor_parallel_size: int = 1):
+                 gpu_memory_utilization: float = 0.2, tensor_parallel_size: int = 1,
+                 pipeline_parallel_size: int = 1):
         super().__init__(dtype=dtype, trust_remote_code=trust_remote_code,
                          max_model_len=max_model_len, tokenizer=tokenizer,
-                         enable_prefix_caching=enable_prefix_caching)
+                         enable_prefix_caching=enable_prefix_caching,
+                         pipeline_parallel_size=pipeline_parallel_size)
         self.gpu_memory_utilization = gpu_memory_utilization
         self.tensor_parallel_size = tensor_parallel_size
 

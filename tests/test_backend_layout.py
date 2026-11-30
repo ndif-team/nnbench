@@ -88,6 +88,77 @@ def test_entry_resolves_the_system_code_without_importing_engines():
     assert layout.module_name(BACKENDS / "vllm-lens/cells_opt.py") == "backends.vllm-lens.cells_opt"
 
 
+@pytest.mark.parametrize("config,cls,pp,tp", [
+    ("paper/async/opt/taps", "NnsightAsyncOptBackend", 1, 1),
+    ("paper/async/opt/taps/tp4", "NnsightAsyncOptBackend", 1, 4),
+    ("paper/opt/taps/pp2-tp4", "NnsightOptBackend", 2, 4),
+    ("paper/pp4-tp2", "VLLMSyncBackend", 4, 2),
+])
+def test_paper_configs_build_their_backend_and_forward_parallel_sizes(monkeypatch, config, cls,
+                                                                       pp, tp):
+    import importlib
+    import json
+    from types import SimpleNamespace
+
+    options = layout.config(f"nnsight-vllm/{config}").options
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", json.dumps(options))
+    backend = importlib.import_module("backends.nnsight-vllm.backend")
+    spec = SimpleNamespace(vllm_kwargs={})
+    monkeypatch.setattr(importlib.import_module("backends.nnsight-vllm.backend_opt"),
+                        "spec_taps", lambda spec: ["decoder_blocks.*.output"])
+    be, run = backend.create_backend(spec)
+    assert type(be).__name__ == cls
+    assert be._engine_kwargs().get("pipeline_parallel_size", 1) == pp
+    assert be.tensor_parallel_size == tp
+    assert run.engine.params.get("pipeline_parallel_size", 1) == pp
+    if "async" in config:
+        assert be.concurrent_requests and be.name == "nnsight_opt"
+        assert be.taps == ("decoder_blocks.*.output",)
+        assert be._model_kwargs()["taps"] == ["decoder_blocks.*.output"]
+
+
+def test_async_opt_installs_and_clears_edits_on_the_engine_loop():
+    import asyncio
+    import importlib
+    import threading
+    from types import SimpleNamespace
+
+    opt = importlib.import_module("backends.nnsight-vllm.backend_opt")
+    calls = []
+
+    class Registration:
+        async def ainstall(self, payload):
+            calls.append(("install", payload, asyncio.get_running_loop()))
+
+        async def auninstall(self):
+            calls.append(("uninstall", None, asyncio.get_running_loop()))
+
+        def install(self, payload):
+            raise NotImplementedError("a plain install on an async engine")
+
+        def clear(self):            # nnsight's clear calls uninstall
+            self.uninstall()
+
+    model = SimpleNamespace(edit=lambda **kw: SimpleNamespace(_handle=Registration))
+    be = opt.NnsightAsyncOptBackend()
+    be._install_on_loop(model)
+
+    def first_call(key):
+        handle = model.edit(name=opt.EDIT)._handle()      # what the tracer's exit installs with
+        handle.install(b"block")
+        be.remember_edit(key, handle)
+
+    first_call("k")
+    with be.concurrent_session():                            # a client thread beside the loop
+        worker = threading.Thread(target=first_call, args=("k",))
+        worker.start()
+        worker.join()
+    assert be.edit_installed("k")
+    be.clear_edit()
+    assert [c[0] for c in calls] == ["install", "install", "uninstall", "uninstall"]
+    assert all(c[2] is be._loop for c in calls)              # the duplicate is cleared, the first kept
+
+
 def test_opt_taps_name_each_family_blocks_where_vllm_mounts_them():
     import importlib
 

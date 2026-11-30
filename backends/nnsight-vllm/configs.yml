@@ -1,7 +1,8 @@
 # nnsight on vLLM. `mode` in a config's options selects the realization (backend.py): sync is
 # nnsight's documented LLM path and the default, async drives AsyncLLM with one request per unit,
-# opt runs installed edits and plain requests (cells_opt.py). Image keys name the nnsight release;
-# `default` is the Dockerfile's own ARG values (the development commit on vLLM 0.19.1).
+# opt runs installed edits and plain requests (cells_opt.py), async-opt the same on AsyncLLM. Image
+# keys name the nnsight release; `default` is the Dockerfile's own ARG values (the development
+# commit on vLLM 0.19.1).
 images:
   default: {}
   0-7: {VLLM_IMAGE: vllm/vllm-openai:v0.15.1, NNSIGHT_REF: 884bd1c7b0dbd53be01ade6a18843078d90367b4}
@@ -54,6 +55,7 @@ configs:
   paper/async: {image: paper, options: {<<: *base, mode: async}}
   paper/opt: {image: paper, options: {<<: *base, mode: opt}}
   paper/opt/taps: {image: paper, options: {<<: *base, mode: opt, taps: auto}}
+  paper/async/opt/taps: {image: paper, options: {<<: *base, mode: async-opt, taps: auto}}
   paper/tp4: {image: paper, options: {<<: *base, tensor_parallel_size: 4}, gpus: 4}
   paper/tp8: {image: paper, options: {<<: *base, tensor_parallel_size: 8}, gpus: 8}
   paper/pp2-tp4: {image: paper, options: {<<: *base, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
@@ -65,3 +67,4 @@ configs:
   paper/opt/taps/tp8: {image: paper, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 8}, gpus: 8}
   paper/opt/taps/pp2-tp4: {image: paper, options: {<<: *base, mode: opt, taps: auto, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
   paper/opt/taps/pp4-tp2: {image: paper, options: {<<: *base, mode: opt, taps: auto, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  paper/async/opt/taps/tp4: {image: paper, options: {<<: *base, mode: async-opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}

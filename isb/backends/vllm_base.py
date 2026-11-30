@@ -21,7 +21,7 @@ class VLLMBackend(Backend):
 
     def __init__(self, dtype: str | None = None, trust_remote_code: bool = False,
                  max_model_len: int | None = None, tokenizer: str | None = None,
-                 enable_prefix_caching: bool | None = None):
+                 enable_prefix_caching: bool | None = None, pipeline_parallel_size: int = 1):
         # dtype: None runs vLLM's default (bf16 for GPT-2); "float32" matches HF's precision.
         self.dtype = dtype
         # trust_remote_code: lets vLLM read a repo whose config declares custom code (auto_map). The
@@ -40,6 +40,9 @@ class VLLMBackend(Backend):
         # content only, so a prompt of 17+ tokens seen before skips its cached prefix — nnsight hooks
         # never see those positions, and the KV may come from an earlier *intervened* run.
         self.enable_prefix_caching = enable_prefix_caching
+        # pipeline_parallel_size: vLLM's pipeline stages; forwarded only above 1.
+        self.pipeline_parallel_size = pipeline_parallel_size
+
     def _engine_kwargs(self) -> dict:
         """vLLM engine kwargs shared by the in-process backends — fed to nnsight's `VLLM(...)`."""
         kw: dict = {}
@@ -53,4 +56,6 @@ class VLLMBackend(Backend):
             kw["tokenizer"] = self.tokenizer
         if self.enable_prefix_caching is not None:
             kw["enable_prefix_caching"] = self.enable_prefix_caching
+        if self.pipeline_parallel_size > 1:
+            kw["pipeline_parallel_size"] = self.pipeline_parallel_size
         return kw

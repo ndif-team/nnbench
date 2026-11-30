@@ -39,7 +39,8 @@ hands to `create_backend`; every config names it (`{}` for the engine's defaults
 processes per job (`torchrun` ranks for HF tensor parallelism; every rank runs the job and rank 0
 publishes it). `isb/jobs/layout.py` validates the file. For nnsight-vllm, `mode` is `sync` (the
 default: nnsight's documented `LLM` path, one `tracer.invoke` per unit in one trace), `async`
-(`AsyncLLM`, one request per unit) or `opt` (installed edits and plain requests, `cells_opt.py`).
+(`AsyncLLM`, one request per unit), `opt` (installed edits and plain requests, `cells_opt.py`)
+or `async-opt` (the `opt` cells on `AsyncLLM`).
 
 ## Run
 
