@@ -57,9 +57,9 @@ class InterpEngineBackend(Backend):
         # The engine wraps its runner's input preparation on the first capture, steer or attention
         # registration and keeps the wrapper (vllm_capture/_demux.py, `_ensure_patched`); one
         # untimed captured request puts every timed call, a plain one included, on the engine in
-        # that state.
+        # that state. The last layer is a read tap on every static tap set (`spec_static_points`).
         engine.runner.run(engine.model.capture(model.tokenizer("The")["input_ids"],
-                                               ["resid_post.0"]))
+                                               [f"resid_post.{config.num_hidden_layers - 1}"]))
         return model
 
     def plain(self, model, units, *, new_tokens=1):
