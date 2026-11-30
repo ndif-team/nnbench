@@ -31,6 +31,8 @@ import types
 
 import torch
 
+from isb.methodologies.conditional_gen_monitor import (calibrated_threshold, check_monitor,
+                                                       probe_vector)
 from isb.methodologies.readout import checkpoint_direction, checkpoint_of
 from isb.methodologies.registry import cell
 from isb.methodologies.steering import (CALIBRATED, mean_norms, resolve_token,
@@ -215,16 +217,107 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
         with model.edit(name=EDIT) as (tracer, edit):
             if check:
                 rows = nnsight.save([])
+            direction = None                              # moved onto the stream once per request
             for _ in tracer.all():                                # prefill and every decode step
                 if alpha != 0:
                     out = block.output
-                    direction = unit.to(device=out[0].device, dtype=out[0].dtype)
+                    if direction is None:
+                        direction = unit.to(device=out[0].device, dtype=out[0].dtype)
                     stream = out[0] + out[1]
                     if scale_by == "mean_norm":
                         scale = stream.norm(dim=-1).mean()
                     else:
                         scale = stream.norm(dim=-1, keepdim=True)
                     out[0][:] += (alpha * scale) * direction
+                if check:
+                    rows.append(model.logits[-1:].clone())
+        be.remember_edit(key, edit)
+    if not check:                                                 # [new_tokens, B, 1]
+        return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
+    saves = be.run_edit(model, units, max_tokens=new_tokens)
+    return torch.stack([_steps(s["rows"], new_tokens) for s in saves], dim=1)   # [new_tokens, B, vocab]
+
+
+def _monitor_peaks(be, model, prompts, *, probe_layer, condition, probe, token_id, new_tokens):
+    """Each prompt's peak monitor score over an unsteered `new_tokens`-step decode, `[N]`, from a
+    read-only edit installed for this measurement and cleared after it."""
+    import nnsight
+
+    early = model.model.layers[probe_layer]
+    norm, head = model.model.norm, model.lm_head
+    be.clear_edit()
+    with model.edit(name=EDIT) as (tracer, edit):
+        scores = nnsight.save([])
+        probe_d = None
+        for _ in tracer.all():
+            out = early.output
+            row = out[0][-1:] + out[1][-1:]                       # newest fused-stream row
+            if condition == "probe":
+                if probe_d is None:
+                    probe_d = probe.to(device=row.device)
+                scores.append((row.float() @ probe_d).cpu())
+            else:
+                lens = model.logits_processor(head, norm(row))
+                scores.append(lens[0, token_id:token_id + 1].float().cpu())
+    be.remember_edit(("monitor_peaks", probe_layer, condition), edit)
+    saves = be.run_edit(model, prompts, max_tokens=new_tokens)
+    be.clear_edit()
+    return torch.tensor([float(torch.cat(s["scores"]).max()) for s in saves])
+
+
+@cell("conditional_gen_monitor", family="llama", backend="nnsight_opt")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", condition="probe", check=False):
+    """An installed edit runs the monitor at every forward of each request: the newest row's
+    score at `probe_layer` (the probe, or the target's lens logit through `model.logits_processor`)
+    decides an in-place steer of the newest row at `layer` and its host copy (the monitor's log).
+    A timed call returns the generated tokens, `[new_tokens, B, 1]`; a check call's edit also
+    saves each step's engine logits, `[new_tokens, B, vocab]`. `monitor=False` is the plain
+    generation."""
+    import nnsight
+
+    if not monitor and not check:
+        be.clear_edit()
+        return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
+    tau = token_id = unit = probe = None
+    if monitor:
+        check_monitor(probe_layer, layer, condition)
+        token_id = resolve_token(model.tokenizer, target)
+        unit = checkpoint_direction(checkpoint_of(model), token_id)
+        probe = probe_vector(unit.shape[0])
+        tau = calibrated_threshold(
+            be, model, (probe_layer, condition, target, trigger_rate, new_tokens, calibrate_on),
+            trigger_rate, functools.partial(_monitor_peaks, be, model, probe_layer=probe_layer,
+                                            condition=condition, probe=probe, token_id=token_id,
+                                            new_tokens=new_tokens))
+    key = ("conditional_gen_monitor", monitor, probe_layer, layer, condition, target, alpha, tau,
+           check)
+    if not _ensure(be, key):
+        blocks = model.model.layers
+        early, late = blocks[probe_layer], blocks[layer]
+        norm, head = model.model.norm, model.lm_head
+        with model.edit(name=EDIT) as (tracer, edit):
+            if check:
+                rows = nnsight.save([])
+            probe_d = direction = None
+            for _ in tracer.all():                                # prefill and every decode step
+                if monitor:
+                    out = early.output
+                    row = out[0][-1:] + out[1][-1:]               # newest fused-stream row
+                    if condition == "probe":
+                        if probe_d is None:
+                            probe_d = probe.to(device=row.device)
+                        score = (row.float() @ probe_d)[0]
+                    else:
+                        score = model.logits_processor(head, norm(row))[0, token_id].float()
+                    if score > tau:                               # this request's own branch
+                        o = late.output
+                        if direction is None:
+                            direction = unit.to(device=o[0].device, dtype=o[0].dtype)
+                        stream = o[0][-1:] + o[1][-1:]
+                        o[0][-1:] += (alpha * stream.norm(dim=-1, keepdim=True)) * direction
+                        (o[0][-1:] + o[1][-1:]).cpu()              # the monitor's log
                 if check:
                     rows.append(model.logits[-1:].clone())
         be.remember_edit(key, edit)

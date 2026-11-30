@@ -467,6 +467,11 @@ def _bind(params, requires, model):
         raise NotApplicable(f"{model.key} has no {', '.join(missing)} block component")
     resolved = _resolve(params, model, set())
     _check_layers(resolved, model)
+    probe, layer = resolved.get("probe_layer"), resolved.get("layer")
+    if isinstance(probe, int) and isinstance(layer, int) and not probe < layer:
+        # a read that decides a later write: too shallow a model resolves both to one layer
+        raise NotApplicable(f"{model.key} resolves the probe layer to {probe} and the written layer "
+                            f"to {layer}; the probe must come first")
     return resolved
 
 

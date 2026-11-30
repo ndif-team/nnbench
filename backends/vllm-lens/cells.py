@@ -31,6 +31,8 @@ import cloudpickle
 import torch
 import torch.nn.functional as F
 
+from isb.methodologies.conditional_gen_monitor import (calibrated_threshold, check_monitor,
+                                                       probe_vector)
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
@@ -316,13 +318,16 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
 def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm", check=False):
     """The steering cell's steer at `layer` (`_steer_args`: each token's norm for "token_norm", the
-    mean norm for any other scale) on every forward of a greedy `new_tokens`-step decode, or at
+    mean norm for "mean_norm") on every forward of a greedy `new_tokens`-step decode, or at
     `alpha=0` the plain request. A timed call returns the generated tokens, `[new_tokens, B, 1]`; a
     check call carries the same steer and reads each step's next-token logits at the last layer,
     `[new_tokens, B, vocab]`."""
     layer = layer % model.n_layers
     last = model.n_layers - 1
-    scale = "token_norm" if scale_by == "token_norm" else "mean_norm"
+    if scale_by not in ("mean_norm", "token_norm"):
+        raise ValueError(f"unknown decode-steering scale {scale_by!r} (expected 'mean_norm' or "
+                         f"'token_norm', as the shared gen_steering cells)")
+    scale = scale_by
     steer = _steer_args(be, model, units, [layer], target, alpha, scale) if alpha != 0 else None
     if not check:
         return _generated_tokens(model, units, steer, new_tokens=new_tokens).t().unsqueeze(-1)
@@ -333,6 +338,120 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
         saved = _hooked(model, units, [_read_last(last)] * len(units), [last],
                         max_tokens=new_tokens, extra=steer)
     return _steps(saved, new_tokens)                                            # [new_tokens, B, vocab]
+
+
+def _stage(model, layer):
+    """The pipeline stage holding decoder layer `layer` (vLLM's own partition)."""
+    from vllm.distributed.utils import get_pp_indices
+
+    for rank in range(model.pp_size):
+        start, end = get_pp_indices(model.n_layers, rank, model.pp_size)
+        if start <= layer < end:
+            return rank
+    raise ValueError(f"layer {layer} is outside the {model.n_layers}-layer model")
+
+
+def _monitor_fn(*, probe_layer, layer, condition, probe, token_id, eps, tau, direction, alpha,
+                last=None, calibrate=False):
+    """The monitor as one Hook function on `probe_layer` and `layer` (and `last` for a check
+    call's readout). At `probe_layer` it scores the request's newest row: the probe's dot product,
+    or ("lens") the target token's logit through the final norm and the unembedding, both from
+    `ctx.get_parameter` (prefetched under pipeline parallelism, where the first stage holds
+    neither), computed as vLLM's RMSNorm computes it. `calibrate` keeps the scores instead of
+    deciding. At `layer` a request that fired gets its newest row steered by `alpha` times its
+    norm along `direction`, and the steered row copied to the host (the monitor's log). The
+    decision lives in the request's `ctx.saved`, which a worker process holds: both layers must be
+    on one pipeline stage."""
+    moved = {}
+
+    def monitor(ctx, h):
+        if ctx.layer_idx == probe_layer:
+            row = h[-1:]
+            if condition == "probe":
+                if "probe" not in moved:
+                    moved["probe"] = probe.to(h.device)
+                score = (row.float() @ moved["probe"])[0]
+            else:
+                x = row.float()
+                x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)).to(h.dtype)
+                normed = x * ctx.get_parameter("model.norm.weight")
+                score = F.linear(normed, ctx.get_parameter("lm_head.weight"))[0, token_id].float()
+            if calibrate:
+                if _rank0():
+                    _append(ctx, "scores", score.item())
+            else:
+                ctx.saved["_fire"] = bool(score > tau)
+            return None
+        if ctx.layer_idx == last:
+            if _rank0():
+                _append(ctx, "rows", _readout(ctx, h))
+            return None
+        if ctx.layer_idx == layer and ctx.saved.pop("_fire", False):
+            if "dir" not in moved:
+                moved["dir"] = direction.to(device=h.device, dtype=h.dtype)
+            out = h.clone()
+            out[-1:] = h[-1:] + (alpha * h[-1:].norm(dim=-1, keepdim=True)) * moved["dir"]
+            out[-1:].cpu()                                           # the monitor's log
+            return out
+        return None
+    return monitor
+
+
+def _monitor(be, model, units, *, probe_layer, layer, new_tokens, target, alpha, monitor,
+             trigger_rate, calibrate_on, condition, check, write):
+    """The conditional monitor in vLLM-Lens's Hook form. `write(units, hooks, new_tokens)` runs a
+    timed call's write-only decode and returns its tokens `[B, new_tokens]`."""
+    last = model.n_layers - 1
+    if not monitor:
+        if not check:
+            return _generated_tokens(model, units, new_tokens=new_tokens).t().unsqueeze(-1)
+        return _steps(_hooked(model, units, [_read_last(last)] * len(units), [last],
+                              max_tokens=new_tokens), new_tokens)
+    check_monitor(probe_layer, layer, condition)
+    if model.pp_size > 1 and _stage(model, probe_layer) != _stage(model, layer):
+        raise Unsupported(f"the probe at layer {probe_layer} and the write at layer {layer} run "
+                          f"on different pipeline stages: a hook's decision lives in its "
+                          f"request's ctx.saved, which one worker process holds (_worker_ext.py, "
+                          f"_hook_contexts), and the stages exchange only the hidden states")
+    if layer == last:
+        raise ValueError(f"the written layer {layer} is the read-out layer; pick layer < {last}")
+    token_id = resolve_token(model.tokenizer, target)
+    spec = dict(probe_layer=probe_layer, layer=layer, condition=condition,
+                probe=probe_vector(model.config.hidden_size), token_id=token_id,
+                eps=model.config.rms_norm_eps, direction=_direction(model, token_id), alpha=alpha)
+
+    def peaks(prompts):
+        fn = _monitor_fn(**spec, tau=None, calibrate=True)
+        saved = _hooked(model, prompts, [fn] * len(prompts), [probe_layer], max_tokens=new_tokens)
+        return torch.tensor([max(s["scores"]) for s in saved])
+
+    tau = calibrated_threshold(be, model, (probe_layer, condition, target, trigger_rate,
+                                           new_tokens, calibrate_on), trigger_rate, peaks)
+    from vllm_lens import Hook
+
+    if not check:
+        hook = Hook(fn=_monitor_fn(**spec, tau=tau), layer_indices=[probe_layer, layer])
+        return write(units, [hook], new_tokens).t().unsqueeze(-1)            # [new_tokens, B, 1]
+    fn = _monitor_fn(**spec, tau=tau, last=last)
+    return _steps(_hooked(model, units, [fn] * len(units), [probe_layer, layer, last],
+                          max_tokens=new_tokens), new_tokens)               # [new_tokens, B, vocab]
+
+
+@cell("conditional_gen_monitor", family="llama", backend="vllm_lens")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", condition="probe", check=False):
+    """A timed call carries the monitor Hook on each request (`apply_hooks`) through a greedy
+    `new_tokens`-step decode and returns the tokens, `[new_tokens, B, 1]`; a check call also reads
+    each step's next-token logits at the last layer, `[new_tokens, B, vocab]`. `monitor=False`
+    runs the plain request."""
+    def write(prompts, hooks, n):
+        return _generated_tokens(model, prompts, {"apply_hooks": hooks}, new_tokens=n)
+
+    return _monitor(be, model, units, probe_layer=probe_layer, layer=layer,
+                    new_tokens=new_tokens, target=target, alpha=alpha, monitor=monitor,
+                    trigger_rate=trigger_rate, calibrate_on=calibrate_on, condition=condition,
+                    check=check, write=write)
 
 
 @cell("activation_patching", family="llama", backend="vllm_lens")
@@ -505,12 +624,13 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
 
 
 def _last_row_stack(last):
-    """Keep the request's last row at each hooked layer on the GPU and copy the stack to the host
-    once, at the deepest hooked layer."""
+    """Keep a copy of the request's last row at each hooked layer on the GPU and copy the stack to
+    the host once, at the deepest hooked layer. `h` is a view into the layer's clone of the whole
+    batch (`_worker_ext.py`, hook_hidden[start:end]), so the row is copied rather than kept."""
     def read(ctx, h):
         if not _rank0():
             return
-        ctx.saved.setdefault("_rows", []).append(h[-1:])
+        ctx.saved.setdefault("_rows", []).append(h[-1:].clone())
         if ctx.layer_idx == last:
             ctx.saved["stream"] = torch.cat(ctx.saved.pop("_rows")).cpu()
     return read

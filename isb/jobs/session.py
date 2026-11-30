@@ -71,11 +71,42 @@ def spec_taps(spec):
                                        for i in _listed(p)], n)
     if spec.methodology == "activation_patching":
         return _layer_outputs(blocks, [p["layer"] for p in params if "layer" in p], n)
+    if spec.methodology == "conditional_gen_monitor":
+        return _layer_outputs(blocks, [i for p in params if p.get("monitor", True)
+                                       for i in (p["probe_layer"], p["layer"])], n)
     if spec.methodology == "ablation":
         sub = {"mlp": m.mlp_name, "attn": m.attn_name}
         return sorted({f"{blocks}.{p['layer']}.{sub[p['target']]}.output"
                        for p in params if sub.get(p["target"])})
     return []
+
+
+def spec_static_points(spec):
+    """interp-engine's static read taps for a spec (torch-free): `resid_post` at the layers its
+    cells read in timed and check calls, the last layer always (check calls decode it), or "auto"
+    (every layer) when a spec reads every layer or its methodology is not listed here. Read taps
+    are per-token buffers sized to the batch, so a set narrower than "auto" keeps
+    `max_num_batched_tokens`; `nnsight-vllm/*/opt/taps` derives its sites the same way
+    (`spec_taps`)."""
+    params = [t.params for t in spec.tasks] + [spec.baseline.params]
+    if spec.effect is not None:
+        params += [spec.effect.baseline_params, spec.effect.perturbed_params]
+    n = spec.n_layers
+    if spec.methodology in ("logit_lens", "jacobian_lens"):
+        if any(p.get("layers", "all") == "all" for p in params):
+            return "auto"
+        read = [i for p in params for i in p["layers"]]
+    elif spec.methodology in ("steering", "gen_steering", "residual_readout",
+                              "activation_harvest", "gen_capture"):
+        read = [i for p in params for i in _listed(p)]
+    elif spec.methodology == "activation_patching":
+        read = [p["layer"] for p in params if "layer" in p]
+    elif spec.methodology == "ablation":
+        read = []
+    else:
+        return "auto"
+    layers = sorted({i % n for i in read} | {n - 1})
+    return "auto" if len(layers) == n else [f"resid_post.{i}" for i in layers]
 
 
 def spec_position_interventions(spec) -> bool:
@@ -128,6 +159,9 @@ def engine_signature(chosen: Config, spec, *, share: bool = True) -> tuple:
                 merged = {**merged, "taps": list(spec_taps(spec))}
             elif chosen.system == "transformer-lens-vllm":
                 merged = resolve_transformer_lens_options(merged, spec)
+            elif (chosen.system == "interp-engine-vllm"
+                    and merged.get("static_points") == "spec"):
+                merged = {**merged, "static_points": spec_static_points(spec)}
             elif chosen.system == "vllm-lens":
                 # 1.3.0 installs sticky Q/K hooks on the first attention_pattern call.
                 extra["qk_hooks"] = spec.methodology == "attention_pattern"

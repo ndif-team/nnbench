@@ -80,7 +80,8 @@ def test_steer_step_replacement_write_semantics():
     hidden = torch.ones(2, HID)
     before = hidden.clone()
     blocks = [_Block((hidden, "kv"))]
-    _steer_step(blocks, None, layer=0, direction=head_direction(None, _Head(), 1), alpha=3.0)
+    _steer_step(blocks, None, layer=0, direction=head_direction(None, _Head(), 1), alpha=3.0,
+                copies={})
     new_hidden, tail = blocks[0].output[0], blocks[0].output[1]
     assert tail == "kv"                                   # tuple tail preserved
     assert new_hidden.data_ptr() != hidden.data_ptr()     # replacement: NEW tensor,
@@ -93,7 +94,8 @@ def test_steer_step_replacement_write_semantics():
 def test_steer_step_handles_plain_tensor_output():
     hidden = torch.ones(2, HID)
     blocks = [_Block(hidden)]
-    _steer_step(blocks, None, layer=0, direction=head_direction(None, _Head(), 2), alpha=1.0)
+    _steer_step(blocks, None, layer=0, direction=head_direction(None, _Head(), 2), alpha=1.0,
+                copies={})
     assert not isinstance(blocks[0].output, tuple)
     assert torch.allclose(blocks[0].output, hidden + torch.tensor([0.0, 0.0, 2.0, 0.0]))
 

@@ -29,14 +29,16 @@ def _lens_proxy(blocks, norm, head, *, layers, unembed, last_fn, residual="plain
         for i in idx:
             normed = norm(last_fn(_resid(blocks[i].output, residual)))
             if unembed == "module":
-                rows.append(head(normed))
+                logits = head(normed)
             elif unembed == "logits_processor":
-                rows.append(processor(head, normed))
+                logits = processor(head, normed)
             elif unembed == "weight":
-                rows.append(F.linear(normed, head.weight))
+                logits = F.linear(normed, head.weight)
             else:
                 raise ValueError(f"unknown unembed {unembed!r}")
-    return torch.stack([r.argmax(-1, keepdim=True) for r in rows] if top else rows, dim=0)
+            # the top-1 id is taken per layer, so one layer's [B, vocab] logits live at a time
+            rows.append(logits.argmax(-1, keepdim=True) if top else logits)
+    return torch.stack(rows, dim=0)
 
 
 @cell("logit_lens", family="*", backend="hf", realizations=[{"unembed": "weight"}])

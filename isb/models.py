@@ -154,6 +154,11 @@ MODELS = {m.key: m for m in (
     # the */gpu4 and */tp4 configs. Qwen3-8B (same family, one GPU) checks a config before it.
     Model("llama3.3-70b", "meta-llama/Llama-3.3-70B-Instruct", "llama", 80),
     Model("qwen3-8b", "Qwen/Qwen3-8B", "llama", 36),
+    # The Llama-3.1 dense ladder (8B on one GPU, 70B over four, 405B over eight); the 405B
+    # checkpoint ships FP8 weights (fbgemm_fp8), which vLLM loads as stored.
+    Model("llama3.1-8b", "meta-llama/Llama-3.1-8B-Instruct", "llama", 32),
+    Model("llama3.1-70b", "meta-llama/Llama-3.1-70B-Instruct", "llama", 80),
+    Model("llama3.1-405b-fp8", "meta-llama/Llama-3.1-405B-Instruct-FP8", "llama", 126),
     # Text-only checkpoint of a multimodal-wrapper arch: transformers auto-routes it to the text-only
     # ForCausalLM, but nnsight's LanguageModel refuses the repo by model_type (the guard exempts
     # explicit automodels; see HFBackend).

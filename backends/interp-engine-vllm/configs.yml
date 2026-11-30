@@ -24,3 +24,9 @@ configs:
   1-14-3/tp4: {image: 1-14-3, options: {<<: *base, num_gpus: 4}, gpus: 4}
   1-14-3/static/tp2: {image: 1-14-3, options: {<<: *base, backend: vllm-static, num_gpus: 2}, gpus: 2}
   1-14-3/static/tp4: {image: 1-14-3, options: {<<: *base, backend: vllm-static, num_gpus: 4}, gpus: 4}
+  1-14-3/static/tp8: {image: 1-14-3, options: {<<: *base, backend: vllm-static, num_gpus: 8}, gpus: 8}
+  # `sites`: static read taps at the layers the case reads (`static_points: spec`, the
+  # derivation nnsight-vllm/*/opt/taps uses for its taps), write sites at every layer
+  1-14-3/static/sites: {image: 1-14-3, options: {<<: *base, backend: vllm-static, static_points: spec}}
+  1-14-3/static/sites/tp4: {image: 1-14-3, options: {<<: *base, backend: vllm-static, static_points: spec, num_gpus: 4}, gpus: 4}
+  1-14-3/static/sites/tp8: {image: 1-14-3, options: {<<: *base, backend: vllm-static, static_points: spec, num_gpus: 8}, gpus: 8}

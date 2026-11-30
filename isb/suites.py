@@ -44,7 +44,7 @@ class Suite:
 _SMALL = ("logit_lens", "jacobian_lens", "steering", "gen_steering", "activation_patching",
           "gen_patching", "ablation", "attention_pattern", "attribution_patching", "das",
           "jacobian_collect", "activation_harvest", "gen_capture", "residual_readout",
-          "steering_layers", "activation_harvest_layers")
+          "steering_layers", "activation_harvest_layers", "conditional_gen_monitor")
 _NNSIGHT = ("nnsight-hf/default", "nnsight-vllm/default")
 # Plain vLLM at each release a system under comparison runs (vllm-lens and vllm-hook 0.19.1,
 # TransformerLens 0.20.2, nnsight 0.8.1 0.27.1, interp-engine 0.28.0), compiled and eager.

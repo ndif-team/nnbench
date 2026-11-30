@@ -391,3 +391,10 @@ def das(be, model, m, units, *, train=0, **kwargs):
 def _autograd_unsupported(be, model, m, units, **kwargs):
     raise Unsupported("vLLM workers run under torch.inference_mode() and VLLMDriver exposes "
                       "forward interventions only, with no autograd backward pass")
+
+
+@cell("conditional_gen_monitor", family="*", backend="transformer_lens")
+def conditional_gen_monitor(be, model, m, units, **kwargs):
+    raise Unsupported("interventions are declarative (suppress, scale, add, set: one value per "
+                      "hook, fixed when the forward is submitted, driver.py `_validate_interventions`); "
+                      "no hook reads a value inside the forward to decide a write at a later layer")

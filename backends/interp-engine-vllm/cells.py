@@ -238,9 +238,12 @@ def _next_tokens(model, ids, specs=None, masks=None, *, max_tokens=1):
     engine = model.engine.model
     specs = specs or [None] * len(ids)
     masks = masks or [None] * len(ids)
+    # stop_at_eos=False (vLLM's ignore_eos): every request runs `max_tokens` forwards, as the other
+    # systems' requests do with min_tokens, so an early EOS neither shortens the decode nor leaves
+    # `_token_table` a short row
     return _token_table(_gather(model, [_token_ids(engine.generate_steps(
-        row, max_tokens=max_tokens, temperature=0.0, steering_spec=spec, position_mask=mask))
-        for row, spec, mask in zip(ids, specs, masks)]), max_tokens)
+        row, max_tokens=max_tokens, temperature=0.0, stop_at_eos=False, steering_spec=spec,
+        position_mask=mask)) for row, spec, mask in zip(ids, specs, masks)]), max_tokens)
 
 
 @contextlib.contextmanager
@@ -432,28 +435,28 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
 
 @cell("activation_harvest", family="llama", backend="interp_engine")
 def activation_harvest(be, model, units, *, layer=None, layers=None, export=True):
-    """The documented batch capture, `run_with_cache` over a padded batch and its mask
-    (`interp_engine/capture.py`; from 1.13 the same function is also named `capture`, and
-    `run_with_cache` stays as its alias): on vLLM each row runs unpadded as its own `capture`
-    request, the requests run concurrently for the scheduler to batch, and each returns on CPU;
-    the Cache pads them to [batch, seq, d_model]. Returns the valid rows concatenated in prompt
-    order, one copy: [tokens, d_model], or [len(layers), tokens, d_model] for `layers`, which
-    replaces `layer` (one request per prompt captures every listed point). `export=False` runs the
-    same concurrent requests for one greedy token, since `run_with_cache` needs a capture point,
-    and returns the engine's tokens `[B, 1]` (`generate_steps`)."""
+    """The capture the documented batch capture runs on vLLM (`interp_engine/capture.py`,
+    `_capture_via_protocol`: each row unpadded as its own `capture` request, issued concurrently
+    for the scheduler to batch, each returning `[n_tokens, d_model]` per point on CPU), without
+    the padded `[batch, seq, d_model]` Cache it then builds, which this layout would unpad again.
+    Returns the rows in prompt order, copied once into the result: [tokens, d_model], or
+    [len(layers), tokens, d_model] for `layers`, which replaces `layer` (one request per prompt
+    captures every listed point). `export=False` runs the same concurrent requests for one greedy
+    token and returns the engine's tokens `[B, 1]` (`generate_steps`)."""
+    from interp_engine import to_address
+
     ids = _ids(model, units)
     if not export:
         return _next_tokens(model, ids)
-    from interp_engine import run_with_cache
-
-    width = max(map(len, ids))
-    tokens = torch.tensor([row + [0] * (width - len(row)) for row in ids])
-    mask = (torch.arange(width) < torch.tensor([len(row) for row in ids])[:, None]).long()
     points = [f"resid_post.{i % model.n_layers}" for i in ([layer] if layers is None else layers)]
-    cache = run_with_cache(model.engine.model, tokens, points, attention_mask=mask)
-    valid = torch.cat([cache[point][b, :len(row)] for point in points
-                       for b, row in enumerate(ids)])            # [n_points * tokens, d_model]
-    return valid if layers is None else valid.unflatten(0, (len(points), -1))
+    engine = model.engine.model
+    acts = _gather(model, [engine.capture(row, points) for row in ids])
+    addresses = [to_address(p) for p in points]
+    first = acts[0][addresses[0]]
+    out = first.new_empty((len(points), sum(map(len, ids)), first.shape[-1]))
+    for k, address in enumerate(addresses):
+        torch.cat([a[address] for a in acts], out=out[k])
+    return out if layers is not None else out[0]
 
 
 @cell("gen_capture", family="llama", backend="interp_engine")
@@ -502,3 +505,11 @@ def das(be, model, m, units, *, train=0, **kwargs):
 def _autograd_unsupported(be, model, m, units, **kwargs):
     raise Unsupported("vLLM workers run under torch.inference_mode() and interp-engine exposes "
                       "forward capture/steering RPCs only, with no autograd backward pass")
+
+
+@cell("conditional_gen_monitor", family="*", backend="interp_engine")
+def conditional_gen_monitor(be, model, m, units, **kwargs):
+    raise Unsupported("a request's steer is a SteeringSpec registered before the request runs "
+                      "(vllm_backend.py, `_register_write` ahead of `engine.generate`), and every "
+                      "write op adds or removes along given directions; no op reads a captured "
+                      "value inside the forward to decide a write at a later layer of that step")

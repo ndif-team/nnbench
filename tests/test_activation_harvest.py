@@ -1,7 +1,6 @@
 """Activation harvesting cells (isb/methodologies/activation_harvest.py): what each engine's export
 contains. No GPU; fake backends serve the block output each engine serves, on a family whose module
 names differ from every bundled one."""
-import pytest
 import torch
 
 import isb.methodologies  # noqa: F401  (registers the cells)
@@ -38,20 +37,23 @@ class _Model:
 
 
 class _HF:
-    """One padded batch on the tokenizer's padding side (nnsight left-pads a causal decoder); pad
-    positions hold values."""
+    """One padded batch on the tokenizer's padding side (nnsight left-pads a causal decoder) with
+    its attention mask among the model's inputs; pad positions hold values."""
     name = "hf"
-
-    def __init__(self, extra_pad=0):
-        self.extra_pad = extra_pad
 
     def run(self, model, prompts, build, *, keep_dtype=False):
         acts = [_acts(p) for p in prompts]
-        width = max(len(a) for a in acts) + self.extra_pad
+        width = max(len(a) for a in acts)
         pad = lambda a: torch.full((width - len(a), D), 1e4)    # noqa: E731
         left = model.tokenizer.padding_side == "left"
         batch = torch.stack([torch.cat([pad(a), a] if left else [a, pad(a)]) for a in acts])
-        model.trunk.decoder_blocks[1].output = (batch, "attention weights")
+        ones = lambda a: torch.ones(len(a), dtype=torch.long)   # noqa: E731
+        zeros = lambda a: torch.zeros(width - len(a), dtype=torch.long)   # noqa: E731
+        mask = torch.stack([torch.cat([zeros(a), ones(a)] if left else [ones(a), zeros(a)])
+                            for a in acts])
+        model.inputs = ((), {"attention_mask": mask})
+        for i, block in enumerate(model.trunk.decoder_blocks):
+            block.output = (batch + 100 * i, "attention weights")
         out = build(list(range(len(prompts)))).detach().cpu()
         return out if keep_dtype else out.float()
 
@@ -71,22 +73,23 @@ class _VLLM:
 def test_hf_exports_every_valid_token_in_prompt_order():
     prompts = ["the cat sat", "dogs", "a quick brown fox"]
     batched = HF(_HF(), _Model(), PROFILE, prompts, layer=1)
-    assert torch.equal(batched, torch.cat([_acts(p) for p in prompts]))      # [8, d], no pad row
+    assert torch.equal(batched, torch.cat([_acts(p) + 100 for p in prompts]))   # [8, d], no pad row
     alone = torch.cat([HF(_HF(), _Model(), PROFILE, [p], layer=1) for p in prompts])
     assert torch.equal(batched, alone)                     # the per-prompt reference's layout
 
 
-def test_hf_refuses_a_batch_its_token_counts_do_not_describe():
-    with pytest.raises(ValueError, match="padded to 5 positions"):
-        HF(_HF(extra_pad=1), _Model(), PROFILE, ["the cat sat", "a quick brown fox"], layer=1)
-
-
-def test_hf_refuses_a_right_padded_batch():
+def test_hf_mask_selects_the_valid_tokens_on_either_padding_side():
     prompts = ["the cat sat", "a quick brown fox"]
-    with pytest.raises(ValueError, match="pads on the right"):
-        HF(_HF(), _Model(padding_side="right"), PROFILE, prompts, layer=1)
-    alone = HF(_HF(), _Model(padding_side="right"), PROFILE, prompts[:1], layer=1)
-    assert torch.equal(alone, _acts(prompts[0]))           # one prompt has no padding to locate
+    right = HF(_HF(), _Model(padding_side="right"), PROFILE, prompts, layer=1)
+    assert torch.equal(right, torch.cat([_acts(p) + 100 for p in prompts]))
+
+
+def test_hf_layers_stack_each_layers_valid_tokens():
+    prompts = ["the cat sat", "dogs"]
+    out = HF(_HF(), _Model(), PROFILE, prompts, layers=[1, 0])
+    valid = torch.cat([_acts(p) for p in prompts])
+    assert out.shape == (2, len(valid), D)
+    assert torch.equal(out[0], valid + 100) and torch.equal(out[1], valid)    # listed order
 
 
 def test_vllm_exports_the_summed_stream_on_a_fused_residual_family():

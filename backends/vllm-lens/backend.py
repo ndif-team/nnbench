@@ -9,6 +9,7 @@ state its hooks read: it sets VLLM_USE_V2_MODEL_RUNNER=0 unless the environment 
 runner (`_activations_plugin.py`).
 """
 import contextlib
+import threading
 from dataclasses import dataclass, field
 from importlib import metadata
 
@@ -28,6 +29,21 @@ class LensModel:
     transports: dict = field(default_factory=dict)   # J-lens transport spec -> maps, built once
     steers: dict = field(default_factory=dict)       # steering row -> the extra_args that steer it
     persistent_key: object = None                    # active LLM.register_hooks key on vllm_lens_opt
+    pp_size: int = 1                                 # the engine's pipeline_parallel_size
+    # concurrent clients of one engine register a persistent hook once (register_hooks appends)
+    persist_lock: object = field(default_factory=threading.Lock)
+
+
+def prefetched(engine_options):
+    """The parameters every rank needs whole before its hooks read them (README "Accessing model
+    parameters from hooks"): the head under tensor parallelism, which `ctx.get_parameter` would
+    all-gather on every call, and under pipeline parallelism also the final norm, since a stage
+    other than the last holds neither (`prefetch_parameters` broadcasts them over the PP group)."""
+    if engine_options.get("pipeline_parallel_size", 1) > 1:
+        return ["lm_head.weight", "model.norm.weight"]
+    if engine_options.get("tensor_parallel_size", 1) > 1:
+        return ["lm_head.weight"]
+    return []
 
 
 def clear_persistent_hooks(model) -> None:
@@ -64,14 +80,15 @@ class VLLMLensBackend(Backend):
         from vllm import LLM
 
         llm = LLM(model=repo, enforce_eager=True, **self.engine_options)
-        if self.engine_options.get("tensor_parallel_size", 1) > 1:
+        if prefetched(self.engine_options):
             # ctx.get_parameter all-gathers a vocab-sharded lm_head on every call unless it was
             # prefetched (_helpers/types.py, HookContext.get_parameter); the logit-lens and
             # jacobian-lens examples prefetch it once before generating.
-            llm.prefetch_params(["lm_head.weight"])
+            llm.prefetch_params(prefetched(self.engine_options))
         config = AutoConfig.from_pretrained(repo)
         return _with_hooks(LensModel(llm, llm.get_tokenizer(), config, config.num_hidden_layers,
-                                     llm.llm_engine.model_config.dtype))
+                                     llm.llm_engine.model_config.dtype,
+                                     pp_size=self.engine_options.get("pipeline_parallel_size", 1)))
 
     def plain(self, model, units, *, new_tokens=1):
         """A plain generate on the plugin's engine: no extra_args and no persistent hooks, so the
@@ -145,6 +162,28 @@ class AsyncRequests:
         self.engine = engine                 # vllm.v1.engine.async_llm.AsyncLLM
         self._gather = gather
 
+    def collective_rpc(self, method, args=()):
+        return self._gather([self.engine.collective_rpc(method, args=args)])[0]
+
+    def register_hooks(self, hooks):
+        """Persistent hooks on the serving engine: the two RPCs vLLM-Lens's own server sends for
+        `POST /v1/hooks/register` (`_hooks_router.py`, `register_hooks`), and the flag its
+        `AsyncLLM.generate` patch reads to run them on every request (`_patched_generate`:
+        `_has_persistent_hooks`). Write-only: results stay on the workers, since collecting them
+        drains every request's, so readouts keep per-request hooks."""
+        import cloudpickle
+
+        if not getattr(self.engine, "_hooks_installed", False):
+            self.collective_rpc("install_hooks")
+            self.engine._hooks_installed = True
+        self.collective_rpc("set_persistent_hooks", (cloudpickle.dumps(hooks),))
+        self.engine._has_persistent_hooks = True
+
+    def clear_hooks(self):
+        """`POST /v1/hooks/clear`: remove the persistent hooks and their accumulated contexts."""
+        self.collective_rpc("clear_persistent_hooks")
+        self.engine._has_persistent_hooks = False
+
     def generate(self, prompts, params, use_tqdm=False):
         import uuid
 
@@ -191,14 +230,16 @@ class _AsyncLLMEngine:
         engine = AsyncLLM.from_engine_args(
             AsyncEngineArgs(model=repo, enforce_eager=True, **self.engine_options),
             usage_context=UsageContext.LLM_CLASS)
-        if self.engine_options.get("tensor_parallel_size", 1) > 1:
+        if prefetched(self.engine_options):
             # The RPC `LLM.prefetch_params` sends (`_activations_plugin.py`,
             # `_llm_prefetch_params`); AsyncLLM has no such method.
-            self._gather([engine.collective_rpc("prefetch_parameters", args=(["lm_head.weight"],))])
+            self._gather([engine.collective_rpc("prefetch_parameters",
+                                                args=(prefetched(self.engine_options),))])
         config = AutoConfig.from_pretrained(repo)
         return _with_hooks(LensModel(AsyncRequests(engine, self._gather),
                                      SerialTokenizer(AutoTokenizer.from_pretrained(repo)), config,
-                                     config.num_hidden_layers, engine.model_config.dtype))
+                                     config.num_hidden_layers, engine.model_config.dtype,
+                                     pp_size=self.engine_options.get("pipeline_parallel_size", 1)))
 
     def _gather(self, coros):
         """Run the coroutines together on the one persistent loop (a fresh loop per call would close
@@ -236,9 +277,11 @@ class _AsyncLLMEngine:
             self._loop_thread = None
 
     def plain(self, model, units, *, new_tokens=1):
-        """No extra_args, so the patch installs and sends nothing for the request."""
+        """No extra_args and no persistent hooks, so the patch installs and sends nothing for the
+        request."""
         from vllm import SamplingParams
 
+        clear_persistent_hooks(model)
         model.llm.generate(prompts_of(units),
                            SamplingParams(max_tokens=new_tokens, min_tokens=new_tokens,
                                           temperature=0.0, top_p=1.0))

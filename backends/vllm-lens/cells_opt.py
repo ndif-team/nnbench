@@ -6,8 +6,10 @@ documented path:
   `_activations_plugin.py`) on offline `vllm.LLM` eliminate per-request `set_hook_data` /
   `get_hook_results` / `clear_hook_contexts` RPCs (`2B + 2` RPCs -> `0` on write-only timed calls
   and `2` batch RPCs on readouts) and keep closure state (such as Jacobian-lens transport maps)
-  resident on the worker GPU across requests; `AsyncLLM` (`opt/async`) falls back to per-request
-  `apply_hooks` with deduplicated closures so concurrent multi-tenant requests stay isolated.
+  resident on the worker GPU across requests. On `AsyncLLM` (`opt/async`) write-only timed calls
+  register the hook the way vLLM-Lens's server does (`POST /v1/hooks/register`), removing four RPCs
+  per request; readouts keep per-request `apply_hooks`, since a bulk collect drains the results of
+  every request in flight.
 - `logit_lens` stacks every layer's last row on the GPU and runs one unembedding pass at the
   deepest read layer instead of one full-vocab projection per layer.
 - `jacobian_lens` deduplicates closures across prompts sharing a readout index, caches transport
@@ -32,8 +34,9 @@ from isb.data import locate
 
 from .backend import clear_persistent_hooks
 from .cells import (
-    _autograd_unsupported, _generated_tokens, _in_order, _logits, _read_last, _rows, _steer_args,
-    _steps, activation_harvest, activation_patching, attention_pattern, das, gen_patching,
+    _autograd_unsupported, _generated_tokens, _in_order, _logits, _monitor, _read_last, _rows,
+    _steer_args, _steps, activation_harvest, activation_patching, attention_pattern,
+    conditional_gen_monitor as _monitor_base, das, gen_patching,
     gen_steering as _gen_steering_base, steering as _steering_base,
 )
 
@@ -57,17 +60,27 @@ def _unembed(ctx, x):
 
 
 def _can_persist(model) -> bool:
-    """Whether `model.llm` supports offline persistent hooks (`vllm.LLM`, not `AsyncLLM`)."""
+    """Whether `model.llm` collects persistent hooks' results in bulk (offline `vllm.LLM`): the
+    readouts' persistent form."""
+    return hasattr(model.llm, "collect_hook_results")
+
+
+def _can_persist_write(model) -> bool:
+    """Whether `model.llm` registers persistent hooks: offline `vllm.LLM`, and the serving engine
+    through the server's register RPCs (`backend.AsyncRequests.register_hooks`). The write-only
+    timed calls' form."""
     return hasattr(model.llm, "register_hooks")
 
 
 def _ensure_persistent(model, key, build_hooks):
-    """Register `build_hooks()` persistently under `key` when not already active."""
-    if model.persistent_key != key:
-        if model.persistent_key is not None:
-            model.llm.clear_hooks()
-        model.llm.register_hooks(build_hooks())
-        model.persistent_key = key
+    """Register `build_hooks()` persistently under `key` when not already active; concurrent
+    clients of one engine register it once (`register_hooks` appends)."""
+    with model.persist_lock:
+        if model.persistent_key != key:
+            if model.persistent_key is not None:
+                model.llm.clear_hooks()
+            model.llm.register_hooks(build_hooks())
+            model.persistent_key = key
 
 
 def _persistent_write(model, prompts, key, build_hooks, *, new_tokens=1):
@@ -146,7 +159,10 @@ def logit_lens(be, model, units, *, layers="all", check=False):
     def lens(ctx, h):
         if not _rank0():
             return
-        ctx.saved.setdefault("_rows", []).append(h[-1:])      # a fresh clone per layer, on GPU
+        # h is a view into the layer's clone of the whole batch (`_worker_ext.py`: hook_hidden is
+        # cloned once per layer, each request gets hook_hidden[start:end]); a kept view would hold
+        # every layer's [total_tokens, d] clone until the last layer, so the row is copied
+        ctx.saved.setdefault("_rows", []).append(h[-1:].clone())
         if ctx.layer_idx == last:
             stacked = torch.cat(ctx.saved.pop("_rows"))
             logits = _unembed(ctx, stacked)
@@ -191,7 +207,7 @@ def _jlens_opt_fn(maps, last, pos, check):
     def lens(ctx, h):
         if not _rank0():
             return
-        ctx.saved.setdefault("_rows", []).append(h[pos].unsqueeze(0))       # on GPU
+        ctx.saved.setdefault("_rows", []).append(h[pos].unsqueeze(0).clone())   # a copy, not a view
         if ctx.layer_idx == last:
             x = torch.cat(ctx.saved.pop("_rows"))                           # [n_layers, d]
             if maps is not None:
@@ -279,7 +295,7 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
     if not check:
         if not hooks:
             return _generated_tokens(model, units)                                  # [B, 1]
-        if _can_persist(model):
+        if _can_persist_write(model):
             return _persistent_write(model, units, ("ablation", layer, target), lambda: hooks)
         return _generated_tokens(model, units, {"apply_hooks": hooks})              # [B, 1]
     readout = Hook(fn=_read_last(last), layer_indices=[last])
@@ -295,7 +311,7 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
     steered = [i % model.n_layers for i in (layers if layers is not None else [layer])]
     if alpha != 0 and last in steered:
         raise ValueError(f"steer layers {steered} include the read-out layer; pick layers < {last}")
-    if not (_can_persist(model) and alpha != 0 and not check):
+    if not (_can_persist_write(model) and alpha != 0 and not check):
         return _steering_base(be, model, units, layer=layer, layers=layers, target=target,
                               alpha=alpha, scale_by=scale_by, check=check)
     steer = _steer_args(be, model, units, steered, target, alpha, scale_by)
@@ -312,8 +328,8 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
     """`cells.py`'s decode steering, using persistent hooks on offline `vllm.LLM` when
     `scale_by="mean_norm"`."""
     layer = layer % model.n_layers
-    scale = "token_norm" if scale_by == "token_norm" else "mean_norm"
-    if not (_can_persist(model) and alpha != 0 and scale == "mean_norm" and not check):
+    scale = scale_by
+    if not (_can_persist_write(model) and alpha != 0 and scale == "mean_norm" and not check):
         return _gen_steering_base(be, model, units, layer=layer, target=target, alpha=alpha,
                                   new_tokens=new_tokens, scale_by=scale_by, check=check)
     steer = _steer_args(be, model, units, [layer], target, alpha, scale)
@@ -324,11 +340,12 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
 
 
 def _last_row_stack(last):
-    """Keep the request's last row at each hooked layer on the GPU and copy the stack once."""
+    """Keep a copy of the request's last row at each hooked layer on the GPU and copy the stack to
+    the host once."""
     def read(ctx, h):
         if not _rank0():
             return
-        ctx.saved.setdefault("_rows", []).append(h[-1:])
+        ctx.saved.setdefault("_rows", []).append(h[-1:].clone())
         if ctx.layer_idx == last:
             ctx.saved["stream"] = torch.cat(ctx.saved.pop("_rows")).cpu()
     return read
@@ -390,6 +407,28 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False
             raise RuntimeError(f"collected {len(picked)} per-step rows, expected {new_tokens}")
         rows.append(torch.cat(picked))
     return torch.stack(rows, dim=1)                                             # [new_tokens, B, d]
+
+
+@cell("conditional_gen_monitor", family="llama", backend="vllm_lens_opt")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", condition="probe", check=False):
+    """`cells.py`'s monitor, its timed calls registering the monitor Hook persistently."""
+    if not _can_persist_write(model):
+        return _monitor_base(be, model, units, probe_layer=probe_layer, layer=layer,
+                             new_tokens=new_tokens, target=target, alpha=alpha, monitor=monitor,
+                             trigger_rate=trigger_rate, calibrate_on=calibrate_on,
+                             condition=condition, check=check)
+
+    def write(prompts, hooks, n):
+        key = ("conditional_gen_monitor", probe_layer, layer, condition, target, alpha,
+               trigger_rate, n, calibrate_on)
+        return _persistent_write(model, prompts, key, lambda: hooks, new_tokens=n)
+
+    return _monitor(be, model, units, probe_layer=probe_layer, layer=layer,
+                    new_tokens=new_tokens, target=target, alpha=alpha, monitor=monitor,
+                    trigger_rate=trigger_rate, calibrate_on=calibrate_on, condition=condition,
+                    check=check, write=write)
 
 
 cell("activation_patching", family="llama", backend="vllm_lens_opt")(activation_patching)

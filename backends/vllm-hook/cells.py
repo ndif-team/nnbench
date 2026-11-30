@@ -96,26 +96,28 @@ def _stored_weights(model):
     return model.weights["host"]
 
 
-def _weights(model, keep):
-    """The final norm and unembedding on the GPU in fp32: kept for later calls when `keep` (the
+def _weights(model, keep, dtype):
+    """The final norm and unembedding on the GPU in `dtype`: kept for later calls when `keep` (the
     readout a timed call runs), else for this call only, so the GPU holds no weights that only check
     calls use."""
-    if "gpu" in model.weights:
-        return model.weights["gpu"]
-    weights = {key: w.to("cuda", torch.float32) for key, w in _stored_weights(model).items()}
+    if ("gpu", dtype) in model.weights:
+        return model.weights["gpu", dtype]
+    weights = {key: w.to("cuda", dtype) for key, w in _stored_weights(model).items()}
     if keep:
-        model.weights["gpu"] = weights
+        model.weights["gpu", dtype] = weights
     return weights
 
 
 def _project(model, rows, keep, top=False):
-    """Final RMSNorm, then the unembedding, on the GPU in fp32; the result on the host.
-    rows: [n, d_model] -> [n, vocab], or with `top` the top-1 token ids [n, 1]. `keep` as
-    `_weights`."""
-    w = _weights(model, keep)
+    """Final RMSNorm, then the unembedding, on the GPU; the result on the host. rows: [n, d_model]
+    -> [n, vocab] in fp32, or with `top` the top-1 token ids [n, 1], projected in the checkpoint's
+    stored dtype as the engine's own head computes it (the norm in fp32, cast back before the
+    gain). `keep` as `_weights`."""
+    dtype = _stored_weights(model)["unembed"].dtype if top else torch.float32
+    w = _weights(model, keep, dtype)
     x = rows.to("cuda", torch.float32)
-    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + model.config.rms_norm_eps) * w["norm"]
-    logits = x @ w["unembed"].T
+    x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + model.config.rms_norm_eps)).to(dtype)
+    logits = (x * w["norm"]) @ w["unembed"].T
     return (logits.argmax(-1, keepdim=True) if top else logits).cpu()
 
 
@@ -235,13 +237,14 @@ def _plain_tokens(model, prompts):
 
 @cell("logit_lens", family="llama", backend="vllm_hook")
 def logit_lens(be, model, units, *, layers="all", check=False):
-    """The final RMSNorm and unembedding applied in fp32 to the stream after each read layer at
-    each prompt's last token (`_project`): each layer's top-1 token id `[n_layers, B, 1]` for a
-    timed call, the logits `[n_layers, B, vocab]` for a check call."""
+    """The final RMSNorm and unembedding applied to the stream after each read layer at each
+    prompt's last token (`_project`): each layer's top-1 token id `[n_layers, B, 1]` for a timed
+    call, projected in the checkpoint's dtype as the other systems' lenses are, the fp32 logits
+    `[n_layers, B, vocab]` for a check call."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     rows = _last_rows(model, units, idx)                                       # [n_layers, B, d]
-    logits = _project(model, rows.reshape(-1, rows.shape[-1]), keep=True, top=not check)
+    logits = _project(model, rows.reshape(-1, rows.shape[-1]), keep=not check, top=not check)
     return logits.reshape(len(idx), len(units), -1)
 
 
@@ -471,3 +474,11 @@ def das(be, model, m, units, *, train=0, **kwargs):
 def _autograd_unsupported(be, model, m, units, **kwargs):
     raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Hook exposes "
                       "read/steer worker extensions only, with no autograd backward pass")
+
+
+@cell("conditional_gen_monitor", family="*", backend="vllm_hook")
+def conditional_gen_monitor(be, model, m, units, **kwargs):
+    raise Unsupported("an engine carries one worker extension (HookLLM / MiaLLM worker_name): the "
+                      "capture worker reads and writes nothing, the steer worker adds a fixed "
+                      "vector at the listed blocks and reads nothing, so no read can decide a "
+                      "write within a forward")

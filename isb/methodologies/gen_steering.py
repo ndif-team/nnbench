@@ -10,17 +10,18 @@ import torch
 from ..oracle.checks import generated_tokens_match, timed_check_of
 from ..profiles import _resid
 from .observations import record_resolved
-from .readout import checkpoint_direction, checkpoint_of, final_logits
+from .readout import checkpoint_direction, checkpoint_of, engine_copies, final_logits, moved
 from .registry import cell
 from .steering import _attention_mask, _strength_scale, cached_head_direction, resolve_token
 
 timed_check_of("gen_steering")(generated_tokens_match)
 
 
-def _steer_step(blocks, model, *, layer, direction, alpha, residual="plain", scale_by="mean_norm",
-                masked=False):
+def _steer_step(blocks, model, *, layer, direction, alpha, copies, residual="plain",
+                scale_by="mean_norm", masked=False):
     """One decode step's steering write into blocks[layer]'s output. Runs inside the trace, once
-    per step. `masked` reads the padded batch's attention mask for the per-unit mean norm (HF)."""
+    per step; the direction moves onto the stream once per `copies` (`moved`), not at every step.
+    `masked` reads the padded batch's attention mask for the per-unit mean norm (HF)."""
     with torch.no_grad():
         mask = _attention_mask(model) if masked else None         # before the model runs past it
         out = blocks[layer].output
@@ -28,7 +29,7 @@ def _steer_step(blocks, model, *, layer, direction, alpha, residual="plain", sca
         hidden = out[0] if is_tuple else out
         stream = _resid(out, residual)
         scale = _strength_scale(stream, scale_by, mask)
-        vec = direction.to(device=hidden.device, dtype=hidden.dtype)
+        vec = moved(direction, hidden, copies)
         new_hidden = hidden + (alpha * scale) * vec
         blocks[layer].output = (new_hidden, *out[1:]) if is_tuple else new_hidden
 
@@ -43,11 +44,12 @@ def gen_steering_hf(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0,
                     bound="bounded", new_tokens=8, scale_by="mean_norm", check=False):
     _check_bound(bound)
     direction = cached_head_direction(be, model, m, target) if alpha != 0 else None
+    copies = engine_copies(be, model)            # the trace runs in this process: kept per engine
 
     def step(index):
         if alpha != 0:
             _steer_step(m.blocks(model), model, layer=layer, direction=direction, alpha=alpha,
-                        scale_by=scale_by, masked=True)
+                        copies=copies, scale_by=scale_by, masked=True)
         if check:
             return final_logits(model, m.head(model), "head")
 
@@ -65,11 +67,12 @@ def gen_steering_vllm(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0
     record_resolved(residual=residual)
     direction = (checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
                  if alpha != 0 else None)
+    copies = {}                                  # travels with the block: one copy per call
 
     def step(index):
         if alpha != 0:
             _steer_step(m.blocks(model), model, layer=layer, direction=direction, alpha=alpha,
-                        residual=residual, scale_by=scale_by)
+                        copies=copies, residual=residual, scale_by=scale_by)
         if check:
             return final_logits(model, None, "engine")
 

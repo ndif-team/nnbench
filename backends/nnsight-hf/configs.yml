@@ -29,6 +29,7 @@ configs:
   # rank per GPU, every rank runs the whole job and rank 0 publishes it (isb/jobs/entry.py)
   0-8-1/tp2: {image: 0-8-1-tf5-19, options: {<<: *sdpa, tp_size: 2}, gpus: 2, ranks: 2}
   0-8-1/tp4: {image: 0-8-1-tf5-19, options: {<<: *sdpa, tp_size: 4}, gpus: 4, ranks: 4}
+  0-8-1/tp8: {image: 0-8-1-tf5-19, options: {<<: *sdpa, tp_size: 8}, gpus: 8, ranks: 8}
   0-8-2: {image: 0-8-2, options: *sdpa}
   0-8-2/gpu2: {image: 0-8-2, options: {<<: *sdpa, device_map: auto}, gpus: 2}
   0-8-2/gpu4: {image: 0-8-2, options: {<<: *sdpa, device_map: auto}, gpus: 4}

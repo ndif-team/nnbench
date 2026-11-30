@@ -21,6 +21,7 @@ from isb.data import locate
 from .cells import (_autograd_unsupported, _ids, _jlens_maps, _last_rows, _patch_requests,
                     _steer_requests, _transported, _weight, _wire, activation_harvest,
                     attention_pattern, das, gen_capture, gen_patching, residual_readout)
+from .cells import conditional_gen_monitor as _monitor_unsupported
 
 
 def _next_tokens(be, model, prompts, intervene=None):
@@ -155,5 +156,6 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
 cell("attention_pattern", family="llama", backend="transformer_lens_opt")(attention_pattern)
 cell("gen_patching", family="*", backend="transformer_lens_opt")(gen_patching)
 cell("das", family="*", backend="transformer_lens_opt")(das)
+cell("conditional_gen_monitor", family="*", backend="transformer_lens_opt")(_monitor_unsupported)
 cell("attribution_patching", family="*", backend="transformer_lens_opt")(_autograd_unsupported)
 cell("jacobian_collect", family="*", backend="transformer_lens_opt")(_autograd_unsupported)

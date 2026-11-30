@@ -10,6 +10,7 @@ from .activation_harvest import activation_harvest, activation_harvest_layers
 from .activation_patching import activation_patching
 from .attention_pattern import attention_pattern
 from .attribution_patching import attribution_patching
+from .conditional_gen_monitor import conditional_gen_monitor
 from .das import das
 from .gen_capture import gen_capture
 from .gen_patching import gen_patching
@@ -23,7 +24,7 @@ from .steering import steering, steering_layers
 WORKLOADS = {w.name: w for w in (
     logit_lens, jacobian_lens, steering, gen_steering, activation_patching, gen_patching, ablation,
     attention_pattern, attribution_patching, das, jacobian_collect, activation_harvest, gen_capture,
-    residual_readout, steering_layers, activation_harvest_layers,
+    residual_readout, steering_layers, activation_harvest_layers, conditional_gen_monitor,
 )}
 
 

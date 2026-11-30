@@ -83,7 +83,17 @@ class InterpEngineBackend(Backend):
 
 
 def create_backend(spec):
+    from isb.jobs.session import spec_static_points
+
     params = merge_requirements(spec.vllm_kwargs, options())
+    if params.get("static_points") == "spec":
+        # the sites this spec's cells read, as nnsight's `taps: auto` derives its own; write sites
+        # stay at every layer (a write delta is one row, load.py `static_writes`), so every steer
+        # the cells send has its site
+        params["static_points"] = spec_static_points(spec)
+        if params["static_points"] != "auto":
+            params.setdefault("static_writes",
+                              [f"resid_post.{i}" for i in range(spec.n_layers)])
     backend = InterpEngineBackend(**params)
     run = RunConfig(EngineConfig("vllm", mode="interp-engine", params={
         **params, "enforce_eager": backend.backend == "vllm",
