@@ -117,6 +117,25 @@ def test_paper_configs_build_their_backend_and_forward_parallel_sizes(monkeypatc
         assert be._model_kwargs()["taps"] == ["decoder_blocks.*.output"]
 
 
+
+@pytest.mark.parametrize("config,coalesce", [
+    ("paper", True), ("paper/no-coalesce", False), ("paper/opt/taps/no-coalesce", False)])
+def test_no_coalesce_configs_turn_off_the_engines_coalescer(monkeypatch, config, coalesce):
+    import importlib
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("NNSIGHT_VLLM_COALESCE", raising=False)
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", json.dumps(layout.config(f"nnsight-vllm/{config}").options))
+    monkeypatch.setattr(importlib.import_module("backends.nnsight-vllm.backend_opt"),
+                        "spec_taps", lambda spec: ["decoder_blocks.3.output"])
+    be, run = importlib.import_module("backends.nnsight-vllm.backend").create_backend(
+        SimpleNamespace(vllm_kwargs={}))
+    # the workers read the switch from the environment they inherit
+    assert ("NNSIGHT_VLLM_COALESCE" not in __import__("os").environ) == coalesce
+    assert be.coalesce is coalesce and run.engine.params["coalesce"] is coalesce
+    assert "coalesce" not in be._engine_kwargs()
+
 def test_async_opt_installs_and_clears_edits_on_the_engine_loop():
     import asyncio
     import importlib

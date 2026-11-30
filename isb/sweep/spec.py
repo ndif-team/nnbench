@@ -334,7 +334,8 @@ class Asset:
 @dataclass(frozen=True)
 class Row:
     """One workload case: a label saying what it does, semantic params, and the block components
-    it needs beyond what its params reference (`attn`, `mlp`, `mixer`)."""
+    it needs beyond what its params reference (`attn`, `mlp`, `mixer`, or a checkpoint's own
+    `recurrent`, `moe`)."""
     label: str
     params: dict = field(default_factory=dict)
     requires: tuple = ()
@@ -462,7 +463,7 @@ def _check_layers(params, model):
 def _bind(params, requires, model):
     from ..models import FAMILIES
 
-    missing = sorted(set(requires) - FAMILIES[model.family].components)
+    missing = sorted(set(requires) - FAMILIES[model.family].components - set(model.components))
     if missing:
         raise NotApplicable(f"{model.key} has no {', '.join(missing)} block component")
     resolved = _resolve(params, model, set())

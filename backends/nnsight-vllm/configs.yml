@@ -53,9 +53,14 @@ configs:
   0-8-2/opt/taps/tp4: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
   paper: {image: paper, options: {<<: *base}}
   paper/async: {image: paper, options: {<<: *base, mode: async}}
+  # the exact fp32 reference for the kernel slices
+  paper/fp32: {image: paper, options: {<<: *base, dtype: float32}}
   paper/opt: {image: paper, options: {<<: *base, mode: opt}}
   paper/opt/taps: {image: paper, options: {<<: *base, mode: opt, taps: auto}}
   paper/async/opt/taps: {image: paper, options: {<<: *base, mode: async-opt, taps: auto}}
+  # the paper engines with site-level coalescing off (`coalesce: false`, backend.py)
+  paper/no-coalesce: {image: paper, options: {<<: *base, coalesce: false}}
+  paper/opt/taps/no-coalesce: {image: paper, options: {<<: *base, mode: opt, taps: auto, coalesce: false}}
   paper/tp4: {image: paper, options: {<<: *base, tensor_parallel_size: 4}, gpus: 4}
   paper/tp8: {image: paper, options: {<<: *base, tensor_parallel_size: 8}, gpus: 8}
   paper/pp2-tp4: {image: paper, options: {<<: *base, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}

@@ -1553,7 +1553,8 @@ and its `configs`, each naming its image, its engine `options`, and the `gpus` a
 reserves. The backend name is `<system>/<config>`, configs are named
 `<version>[/<mode>][/<flags>][/<tp>]` (`nnsight-vllm/0-8-1/opt/taps/tp4`), and a bare system name
 means `<system>/default`. A realization that needs different code is an option the system's
-`backend.py` dispatches on (`mode: sync | async | opt | async-opt` for nnsight-vllm, sync being the default;
+`backend.py` dispatches on (`mode: sync | async | opt | async-opt` for nnsight-vllm, sync being the default,
+and `coalesce: false` for its engine without site-level coalescing;
 `mode: opt` for vllm-lens and transformer-lens-vllm), never a directory, and every config is listed
 explicitly. `bench.py build` builds each distinct (system, image) once; `bench.py run` starts an
 ephemeral container from the config's image with its options as `ISB_ENGINE_OPTIONS` and its GPUs
@@ -1669,7 +1670,12 @@ citing the old names with their run directories.
 
 **Layout.** `isb/workloads/<methodology>.py`, `isb/models.py`, `isb/suites.py`; `Depth`, `Row`,
 `Workload` and `instantiate` beside `CellConfig` in `isb/sweep/spec.py`; `isb/specs/` is removed.
-Out of scope here: the construct probes and `scripts/perf.py`, which keep their own entry points.
+Out of scope here: the construct probes and `scripts/perf.py`, which keep their own entry points. The SOMNA
+evaluation's `somna-eq*` suites run through `bench.py` (`scripts/run_somna_baselines.py` orders
+EQ1-EQ3 baselines first and checks bf16 and prefix caching off); its EQ5 measurements (decode
+TPOT against tapped layers, salted prefix-cache TTFT and pollution, AST instrumentation, mixed
+traffic) need engine options and request mixes no cell expresses, so `scripts/somna_eq5.py` runs
+them directly on the paper image, one container per engine.
 
 ### 12.17 Load patterns: how requests are issued (2026-10-20; open loop and per-workload patterns 2026-10-21)
 

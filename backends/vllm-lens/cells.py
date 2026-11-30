@@ -34,6 +34,7 @@ import torch.nn.functional as F
 from isb.methodologies.conditional_gen_monitor import (calibrated_threshold, check_monitor,
                                                        probe_vector)
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
+from isb.methodologies.kernel_slice_inspect import window_slice
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
 from isb.data import locate
@@ -47,6 +48,11 @@ _GREEDY = {"temperature": 0.0, "top_p": 1.0}
 
 # Whether the installed release captures the attention kernel's query and key (`output_qk`).
 _QK = tuple(map(int, metadata.version("vllm-lens").split(".")[:2])) >= (1, 3)
+_NO_QK = ("vLLM-Lens 1.2.1 hooks only decoder layers (`_worker_ext.py`, `install_hooks`: "
+          "register_forward_pre_hook/register_forward_hook on each layer of `_get_layers`) and "
+          "hands a hook the layer's hidden-state slice; it has no capture of the attention "
+          "module's query and key (Q/K capture, `output_qk` and `vllm_lens/attention.py`, arrives "
+          "in 1.3.0)")
 
 
 def _rank0():
@@ -663,11 +669,7 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
     call, their log like the reference's, a zero probability floored at the dtype's smallest
     normal first. 1.2.1 has no capture inside a layer."""
     if not _QK:
-        raise Unsupported("vLLM-Lens 1.2.1 hooks only decoder layers (`_worker_ext.py`, "
-                          "`install_hooks`: register_forward_pre_hook/register_forward_hook on "
-                          "each layer of `_get_layers`) and hands a hook the layer's hidden-state "
-                          "slice; it has no capture of the attention module's query and key (Q/K "
-                          "capture, `output_qk` and `vllm_lens/attention.py`, arrives in 1.3.0)")
+        raise Unsupported(_NO_QK)
     from vllm import SamplingParams
     from vllm_lens.attention import attention_patterns
 
@@ -682,6 +684,27 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
         return torch.stack([torch.stack(layer) for layer in probs])
     return torch.stack([torch.stack([torch.log(p.clamp_min(torch.finfo(p.dtype).tiny)) for p in layer])
                         for layer in probs])
+
+
+@cell("attention_slice", family="llama", backend="vllm_lens")
+def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
+    """The attention-pattern cell's read at one layer (`output_qk`, replayed on the client by
+    `vllm_lens.attention.attention_patterns` as `(n_heads, n_prompt, n_prompt)`), then head
+    `head`'s last-query row over the last `window` keys, `[B, window]`: the replay returns whole
+    patterns, so the slice is taken on the client. `export=False` is the plain request's token."""
+    if not export:
+        return _generated_tokens(model, units)
+    if not _QK:
+        raise Unsupported(_NO_QK)
+    from vllm import SamplingParams
+    from vllm_lens.attention import attention_patterns
+
+    clear_persistent_hooks(model)
+    at = layer % model.n_layers
+    params = SamplingParams(max_tokens=1, min_tokens=1, **_GREEDY, extra_args={"output_qk": [at]})
+    outs = model.llm.generate(list(units), params, use_tqdm=False)
+    return torch.stack([window_slice(attention_patterns(out.activations, layer=at)[head, -1],
+                                     window) for out in outs])
 
 
 def _captured(model, prompts, layers, max_tokens, export):

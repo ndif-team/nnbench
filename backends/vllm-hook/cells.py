@@ -50,6 +50,7 @@ import uuid
 import torch
 
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
+from isb.methodologies.kernel_slice_inspect import window_slice
 from isb.methodologies.registry import Unsupported, cell
 from isb.data import locate
 
@@ -412,20 +413,14 @@ def residual_readout(be, model, units, *, layers):
     return _last_rows(model, units, [i % n for i in layers])
 
 
-@cell("attention_pattern", family="llama", backend="vllm_hook")
-def attention_pattern(be, model, units, *, layers="all", check=False):
-    """The last query's attention probabilities `[n_layers, B, n_heads, k_len]`: each request lists
-    the read layers in `output_qk` (attention modules numbered from 0), and the `attn_tracker`
-    analyzer rebuilds every head's probabilities over the prompt from the captured post-RoPE query
-    and keys (`compute_attention_from_qk`). A timed call returns them in the analyzer's dtype; a
-    check call returns their log, a probability that is zero in that dtype floored first at the
-    dtype's smallest normal, as in the HF cell."""
+def _qk_attention(model, units, idx):
+    """Each request's rebuilt attention from one `generate` whose requests list the layers `idx`
+    in `output_qk`: per request, `{attention module: {"attention": [heads, keys]}}` for the last
+    query (`compute_attention_from_qk`)."""
     from vllm import SamplingParams
 
     if model.worker != QK:
         raise _other_worker(model, QK, "Q/K capture")
-    n = model.n_layers
-    idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     llm = model.llm
     params = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0, extra_args={"output_qk": idx})
     # MIA names a disk run by an argument; v0.2.0 keeps the last run's id on the engine object
@@ -441,10 +436,37 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
         weights = llm.analyzer.compute_attention_from_qk(probes=outs[0].probes)
     if len(weights) != len(units):
         raise RuntimeError(f"reconstructed {len(weights)} requests' attention, expected {len(units)}")
+    return weights
+
+
+@cell("attention_pattern", family="llama", backend="vllm_hook")
+def attention_pattern(be, model, units, *, layers="all", check=False):
+    """The last query's attention probabilities `[n_layers, B, n_heads, k_len]`: each request lists
+    the read layers in `output_qk` (attention modules numbered from 0), and the `attn_tracker`
+    analyzer rebuilds every head's probabilities over the prompt from the captured post-RoPE query
+    and keys (`_qk_attention`). A timed call returns them in the analyzer's dtype; a check call
+    returns their log, a probability that is zero in that dtype floored first at the dtype's
+    smallest normal, as in the HF cell."""
+    n = model.n_layers
+    idx = list(range(n)) if layers == "all" else [i % n for i in layers]
+    weights = _qk_attention(model, units, idx)
     probs = [w[f"model.layers.{i}.self_attn.attn"]["attention"] for i in idx for w in weights]
     if check:
         probs = [torch.log(p.clamp_min(torch.finfo(p.dtype).tiny)) for p in probs]
     return torch.stack(probs).reshape(len(idx), len(units), *probs[0].shape)
+
+
+@cell("attention_slice", family="llama", backend="vllm_hook")
+def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
+    """The Q/K probe at one layer and the analyzer's rebuilt probabilities (the attention-pattern
+    cell's read), then head `head`'s last-query row over the last `window` keys, `[B, window]`:
+    the analyzer returns every head over every key, so the slice is taken on the client.
+    `export=False` is the plain request's token."""
+    if not export:
+        return _plain_tokens(model, units)
+    at = layer % model.n_layers
+    return torch.stack([window_slice(w[f"model.layers.{at}.self_attn.attn"]["attention"][head],
+                                     window) for w in _qk_attention(model, units, [at])])
 
 
 # On the AsyncLLM backend (backend.py, VLLMHookAsyncBackend) the same cells read through

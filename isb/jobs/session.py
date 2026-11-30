@@ -66,7 +66,8 @@ def spec_taps(spec):
     if spec.methodology in ("steering", "gen_steering"):
         return _layer_outputs(blocks, [i for p in params if p.get("alpha", 1) != 0
                                        for i in _listed(p)], n)
-    if spec.methodology in ("residual_readout", "activation_harvest", "gen_capture"):
+    if spec.methodology in ("residual_readout", "activation_harvest", "gen_capture",
+                            "probe_readout"):
         return _layer_outputs(blocks, [i for p in params if p.get("export", True)
                                        for i in _listed(p)], n)
     if spec.methodology == "activation_patching":
@@ -78,6 +79,29 @@ def spec_taps(spec):
         sub = {"mlp": m.mlp_name, "attn": m.attn_name}
         return sorted({f"{blocks}.{p['layer']}.{sub[p['target']]}.output"
                        for p in params if sub.get(p["target"])})
+    if spec.methodology == "attention_slice":
+        layers = sorted({p["layer"] % n for p in params if p.get("export", True) and "layer" in p})
+        if spec.family == "deepseek":
+            return [f"{blocks}.{i}.self_attn.mla_attn.mla_attn.kernel" for i in layers]
+        return [f"{blocks}.{i}.{m.attn_name}.attn.kernel" for i in layers if m.attn_name]
+    # the recurrent and routed-expert cells read the first such block at or after `layer`, which
+    # only the loaded module tree resolves; an explicit tap naming no module fails engine load
+    if spec.methodology == "recurrent_state_slice":
+        if spec.family == "qwen3_5":
+            return [f"{blocks}.*.linear_attn.kernel"]
+        if spec.family == "nemotron":
+            return [f"{blocks}.*.mixer.kernel"]
+        return []
+    if spec.methodology == "moe_expert_slice":
+        holder = "mixer" if spec.family == "nemotron" else "mlp"
+        taps = set()
+        for p in params:
+            site = p.get("site", "router_logits")
+            if site == "router_logits":
+                taps.add(f"{blocks}.*.{holder}.gate.output")
+            elif site in ("expert_output", "expert_activation"):
+                taps.add(f"{blocks}.*.{holder}.experts.kernel")
+        return sorted(taps)
     return []
 
 
