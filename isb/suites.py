@@ -360,12 +360,12 @@ SUITES = {s.name: s for s in (
           reference=None, timeout=10800),
     # EQ4 kernel slices (Table 3) on one GPU: FlashAttention (Llama-3.1-8B) and FlashAttention MLA
     # (DeepSeek-V2-Lite) attention probabilities. The reference is the paper engine in fp32; HF
-    # with eager attention is the eager-kernel comparison and vLLM-Lens 1.3.0 / vLLM-Hook's Q/K
-    # worker the out-of-kernel recomputation.
+    # with eager attention is the eager-kernel comparison and vLLM-Lens 1.3.0 / MIA's (vLLM-Hook
+    # 1.0.1) compiled Q/K worker the out-of-kernel recomputation.
     Suite("somna-eq4-kernels",
           entries=(Entry(("attention_slice",), ("llama3.1-8b", "deepseek-v2-lite")),),
           backends=("nnsight-vllm/paper/fp32", "nnsight-hf/eager", "vllm-lens/1-3-0",
-                    "vllm-hook/qk", "vllm-plain/0-30-0", "vllm-plain/0-19-1",
+                    "vllm-hook/1-0-1/qk", "vllm-plain/0-30-0", "vllm-plain/0-32-0",
                     "vllm-plain/0-33-0", "vllm-plain/0-33-0/eager", "nnsight-vllm/paper"),
           reference="nnsight-vllm/paper/fp32", timeout=7200),
     # EQ4 kernel slices (Table 3) of the hybrid MoE models: Gated DeltaNet (Qwen3.5-35B-A3B) and
