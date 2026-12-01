@@ -80,9 +80,11 @@ class _InstalledEdits:
         return [output.saves for output in outputs]
 
     def plain(self, model, units, *, new_tokens=1):
-        """Plain requests with no edit selected (named edits run only when asked for)."""
-        self._finish(model.generate(prompts_of(units), max_tokens=new_tokens,
-                                    min_tokens=new_tokens, temperature=0.0, top_p=1, edits=[]))
+        """The plain requests the trace configs send, with no edit installed: nnsight collects
+        every finished request's saves while any edit is installed, selected or not (nnsight
+        `NNsightLLMEngine.step`, `VLLM._generate_async`)."""
+        self.clear_edit()
+        super().plain(model, units, new_tokens=new_tokens)
 
     def reset_experiment(self, model) -> None:
         with contextlib.suppress(Exception):
@@ -129,7 +131,7 @@ class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
     def load(self, repo: str):
         from nnsight.modeling.vllm import VLLM
 
-        model = VLLM(repo, mode="async", dispatch=True,
+        model = VLLM(repo, mode="async", dispatch=True, disable_log_stats=True,
                      gpu_memory_utilization=self.gpu_memory_utilization, **self._model_kwargs())
         self._install_on_loop(model)
         return model

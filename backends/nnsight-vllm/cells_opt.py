@@ -58,6 +58,9 @@ def _steps(rows, new_tokens):
 
 @cell("logit_lens", family="llama", backend="nnsight_opt")
 def logit_lens(be, model, units, *, layers="all", check=False):
+    """Each layer's last-token fused stream through the final norm and `logits_processor`, one
+    layer at a time so a coalesced readout holds `[B, vocab]` for one layer: timed, the top-1 id
+    per layer; checked, the logits copied to host memory as each layer is read."""
     blocks = model.model.layers
     n = len(blocks)
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
@@ -68,12 +71,12 @@ def logit_lens(be, model, units, *, layers="all", check=False):
             rows = []
             for i in idx:
                 out = blocks[i].output
-                rows.append(out[0][-1:] + out[1][-1:])          # last-token fused stream
-            lens = model.logits_processor(head, norm(torch.cat(rows)))         # one batched readout
-            lens = (lens if check else lens.argmax(-1, keepdim=True)).save()
+                logits = model.logits_processor(head, norm(out[0][-1:] + out[1][-1:]))
+                rows.append(logits.cpu() if check else logits.argmax(-1, keepdim=True))
+            lens = torch.cat(rows).cpu().save()                 # [n_layers, vocab] or [n_layers, 1]
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units)
-    lens = torch.stack([s["lens"].cpu() for s in saves], dim=1)
+    lens = torch.stack([s["lens"] for s in saves], dim=1)
     return lens.float() if check else lens     # [n_layers, B, vocab] checked, [n_layers, B, 1] timed
 
 
@@ -117,8 +120,11 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
                 out = blocks[layer % n].output
                 acts = (out[0] + out[1]).cpu().save()
             else:
-                acts = torch.stack([blocks[i].output[0] + blocks[i].output[1]
-                                    for i in idx]).cpu().save()
+                rows = []
+                for i in idx:
+                    out = blocks[i].output                      # one read of each layer
+                    rows.append(out[0] + out[1])
+                acts = torch.stack(rows).cpu().save()
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units)
     if idx is None:
@@ -230,7 +236,7 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
                         scale = stream.norm(dim=-1, keepdim=True)
                     out[0][:] += (alpha * scale) * direction
                 if check:
-                    rows.append(model.logits[-1:].clone())
+                    rows.append(model.logits[-1:].cpu())
         be.remember_edit(key, edit)
     if not check:                                                 # [new_tokens, B, 1]
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
@@ -319,7 +325,7 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
                         o[0][-1:] += (alpha * stream.norm(dim=-1, keepdim=True)) * direction
                         (o[0][-1:] + o[1][-1:]).cpu()              # the monitor's log
                 if check:
-                    rows.append(model.logits[-1:].clone())
+                    rows.append(model.logits[-1:].cpu())
         be.remember_edit(key, edit)
     if not check:                                                 # [new_tokens, B, 1]
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)

@@ -19,23 +19,17 @@ def _resid(layer, prefix):
 
 
 class _Engine:
-    """The async model: `capture` of resid_post rows, `generate_with_lens` read out in the worker,
+    """The async model: `capture` of resid_post rows (only the asked-for rows from 1.13) and
     `decode_residuals_topk`; every decode records how many rows it unembedded at once."""
 
     def __init__(self):
-        self.decoded, self.lens_calls = [], []
+        self.decoded = []
 
     async def capture(self, ids, points, steering_spec=None, rows=None):
         layers = [int(p.split(".")[1]) for p in points]
         positions = range(len(ids)) if rows is None else rows
         return {p: torch.stack([_resid(layer, ids[:pos + 1]) for pos in positions])
                 for p, layer in zip(points, layers)}
-
-    async def generate_with_lens(self, ids, lenses, *, top_n, max_tokens, skip_before):
-        self.lens_calls.append((list(lenses[0].layers), top_n, max_tokens, skip_before, len(ids)))
-        rows = torch.stack([_resid(layer, ids) for layer in lenses[0].layers])
-        self.decoded.append(len(rows))
-        yield SimpleNamespace(top_ids=[(rows @ W).topk(top_n).indices])
 
     async def decode_residuals_topk(self, flat, *, top_n):
         self.decoded.append(len(flat))
@@ -59,7 +53,6 @@ def _model():
 @pytest.fixture
 def cells(monkeypatch):
     fake = ModuleType("interp_engine")
-    fake.LensSpec = lambda layers: SimpleNamespace(layers=layers)
     fake.to_address = lambda point: point
     monkeypatch.setitem(sys.modules, "interp_engine", fake)
     real = metadata.version
@@ -67,9 +60,7 @@ def cells(monkeypatch):
                         lambda name: "1.14.3" if name == "interp-engine" else real(name))
     from isb.methodologies import registry
     monkeypatch.setattr(registry, "CELLS", dict(registry.CELLS))
-    module = importlib.import_module("backends.interp-engine-vllm.cells")
-    monkeypatch.setattr(module, "_BLOCKS", True)        # 1.14.3, however an earlier test imported it
-    return module
+    return importlib.import_module("backends.interp-engine-vllm.cells")
 
 
 UNITS = [f"prompt number {i}" + "x" * (i % 5) for i in range(19)]   # the last chunk holds 3
@@ -82,18 +73,11 @@ def _expected():
                         for layer in LAYERS]) @ W                    # [n_layers, B, vocab]
 
 
-def test_timed_lens_reads_each_prompts_last_position_in_the_worker(cells):
-    model, engine = _model()
-    out = cells.logit_lens(None, model, UNITS, layers=LAYERS)
-    assert out.shape == (3, len(UNITS), 1)
-    assert torch.equal(out[..., 0], _expected().argmax(-1))
-    assert all(call[0] == [0, 2] and call[1:3] == (1, 0) and call[3] == call[4] - 1
-               for call in engine.lens_calls) and len(engine.lens_calls) == len(UNITS)
-
-
+@pytest.mark.parametrize("blocks", [False, True])                  # capture as on 1.12.0 / 1.14.3
 @pytest.mark.parametrize("check", [False, True])
-def test_captured_rows_decode_a_bounded_number_of_prompts_per_unembed(cells, monkeypatch, check):
-    monkeypatch.setattr(cells, "_BLOCKS", False)                     # 1.12.0: no generate_with_lens
+def test_captured_rows_decode_a_bounded_number_of_prompts_per_unembed(cells, monkeypatch, check,
+                                                                      blocks):
+    monkeypatch.setattr(cells, "_BLOCKS", blocks)
     model, engine = _model()
     out = cells.logit_lens(None, model, UNITS, layers=LAYERS, check=check)
     expected = _expected()

@@ -36,8 +36,9 @@ def _lens_proxy(blocks, norm, head, *, layers, unembed, last_fn, residual="plain
                 logits = F.linear(normed, head.weight)
             else:
                 raise ValueError(f"unknown unembed {unembed!r}")
-            # the top-1 id is taken per layer, so one layer's [B, vocab] logits live at a time
-            rows.append(logits.argmax(-1, keepdim=True) if top else logits)
+            # per layer, so one layer's [B, vocab] logits live on the device at a time: the top-1
+            # id, or the logits copied to host memory
+            rows.append(logits.argmax(-1, keepdim=True) if top else logits.cpu())
     return torch.stack(rows, dim=0)
 
 

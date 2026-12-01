@@ -88,6 +88,22 @@ def test_plan_sessions_collapses_workloads_and_splits_distinct_taps(tmp_path):
     assert len(isolated) == 28 and all(len(p.items) == 1 for p in isolated)
 
 
+def test_async_opt_taps_load_one_engine_per_tap_set(tmp_path):
+    """The AsyncLLM installed-edit mode declares its taps from the case as the sync one does, so
+    cases reading different sites get their own engines; the trace config shares one."""
+    from isb.suites import SUITES
+
+    suite = SUITES["somna-eq1-online-70b"]
+    specs, _ = cases(suite.entries, suite.realizations)
+    jobs = [(tmp_path / f"j{i}", contract.prepare(s, tmp_path / f"j{i}"), s)
+            for i, s in enumerate(specs)]
+    taps, trace = "nnsight-vllm/paper/async/opt/taps/tp4", "nnsight-vllm/paper/async/tp4"
+    assert len({tuple(session.spec_taps(s)) for s in specs}) == len(specs) == 3
+    plans = session.plan_sessions(jobs, [taps, trace])
+    assert sorted(len(p.items) for p in plans if p.backend == taps) == [1, 1, 1]
+    assert [len(p.items) for p in plans if p.backend == trace] == [3]
+
+
 def test_vllm_lens_isolates_attention_pattern_qk_hooks(tmp_path):
     s1 = CellConfig("s1", "logit_lens", "gpt2", "repo",
                     [ExecutionRegime("interactive", ["u1"])],

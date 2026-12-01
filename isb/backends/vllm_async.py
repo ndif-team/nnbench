@@ -94,7 +94,8 @@ class VLLMAsyncBackend(VLLMBackend):
         kw = self._engine_kwargs()
         if self.tensor_parallel_size > 1:
             kw["tensor_parallel_size"] = self.tensor_parallel_size
-        return VLLM(repo, mode="async", dispatch=True,
+        # no per-step stats logging, as vLLM's `LLM` and the other systems' AsyncLLM engines
+        return VLLM(repo, mode="async", dispatch=True, disable_log_stats=True,
                     gpu_memory_utilization=self.gpu_memory_utilization, **kw)
 
     @staticmethod

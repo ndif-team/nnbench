@@ -178,7 +178,7 @@ def engine_signature(chosen: Config, spec, *, share: bool = True) -> tuple:
             merged = merge_requirements(spec.vllm_kwargs, chosen.options)
             extra = {}
             if (chosen.system == "nnsight-vllm"
-                    and merged.get("mode") == "opt"
+                    and merged.get("mode") in ("opt", "async-opt")
                     and merged.get("taps") == "auto"):
                 merged = {**merged, "taps": list(spec_taps(spec))}
             elif chosen.system == "transformer-lens-vllm":
