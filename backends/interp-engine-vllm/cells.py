@@ -102,27 +102,28 @@ def _final_logits(model, ids, specs=None):
     return model.engine.decode_residuals(last).float()
 
 
-# Prompts decoded per unembed, the bound interp-engine's own lens read-out keeps on its vocab-sized
-# intermediate (lens_stream.py, `READOUT_CHUNK`: positions x n_layers rows per decode)
-READOUT_CHUNK = 8
+# Rows unembedded per decode call: 2,048 x a 128,256-token vocabulary is 1.05 GB of fp32 logits
+# (64 prompts of 32 layers, 25 of 80, 16 of 126), so each call stays far from an allocator retry
+# while B=256 takes a handful of calls.
+READOUT_ROW_BUDGET = 2048
 
 
 def _decode_chunked(rows, decode):
-    """`decode` over `[n_layers, B, d]` rows READOUT_CHUNK prompts at a time, joined on the unit
-    axis: `[n_layers, B, ...]`."""
+    """`decode` over `[n_layers, B, d]` rows, as many whole prompts per call as READOUT_ROW_BUDGET
+    holds (at least one), joined on the unit axis: `[n_layers, B, ...]`."""
     n_layers, d = rows.shape[0], rows.shape[-1]
+    chunk = max(1, READOUT_ROW_BUDGET // n_layers)
     return torch.cat([decode(part.reshape(-1, d)).reshape(n_layers, part.shape[1], -1)
-                      for part in rows.split(READOUT_CHUNK, dim=1)], dim=1)
+                      for part in rows.split(chunk, dim=1)], dim=1)
 
 
 @cell("logit_lens", family="llama", backend="interp_engine")
 def logit_lens(be, model, units, *, layers="all", check=False):
     """Each layer's `resid_post` at every prompt's last token, captured once per prompt and decoded
-    in the worker READOUT_CHUNK prompts per call, the bound interp-engine's own lens read-out keeps
-    (lens_stream.py). A timed call uses `decode_residuals_topk(..., top_n=1)`, which interp-engine
-    recommends for lens serving because only top-k ids cross `collective_rpc`, and returns
-    `[n_layers, B, 1]`; a check call returns the full `[n_layers, B, vocab]` logits in fp32 via
-    `decode_residuals`."""
+    in the worker, at most READOUT_ROW_BUDGET rows per call. A timed call uses
+    `decode_residuals_topk(..., top_n=1)`, which interp-engine recommends for lens serving because
+    only top-k ids cross `collective_rpc`, and returns `[n_layers, B, 1]`; a check call returns the
+    full `[n_layers, B, vocab]` logits in fp32 via `decode_residuals`."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     rows = _rows(model, _ids(model, units), idx)                               # [n_layers, B, d]

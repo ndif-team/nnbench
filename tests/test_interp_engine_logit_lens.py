@@ -63,7 +63,7 @@ def cells(monkeypatch):
     return importlib.import_module("backends.interp-engine-vllm.cells")
 
 
-UNITS = [f"prompt number {i}" + "x" * (i % 5) for i in range(19)]   # the last chunk holds 3
+UNITS = [f"prompt number {i}" + "x" * (i % 5) for i in range(19)]
 LAYERS = [2, 0, -1]                                                  # layer 2 twice, out of order
 
 
@@ -78,6 +78,7 @@ def _expected():
 def test_captured_rows_decode_a_bounded_number_of_prompts_per_unembed(cells, monkeypatch, check,
                                                                       blocks):
     monkeypatch.setattr(cells, "_BLOCKS", blocks)
+    monkeypatch.setattr(cells, "READOUT_ROW_BUDGET", 26)     # 8 prompts of 3 layers; the last has 3
     model, engine = _model()
     out = cells.logit_lens(None, model, UNITS, layers=LAYERS, check=check)
     expected = _expected()
@@ -86,4 +87,22 @@ def test_captured_rows_decode_a_bounded_number_of_prompts_per_unembed(cells, mon
         assert torch.equal(out, expected.to(torch.bfloat16).float())
     else:
         assert torch.equal(out[..., 0], expected.argmax(-1))
-    assert engine.decoded == [cells.READOUT_CHUNK * len(LAYERS)] * 2 + [3 * len(LAYERS)]
+    assert engine.decoded == [8 * len(LAYERS)] * 2 + [3 * len(LAYERS)]
+
+
+@pytest.mark.parametrize("n_layers,calls,last", [(32, 4, 64), (80, 11, 6), (126, 16, 16),
+                                                 (4096, 256, 1)])
+def test_prompts_per_decode_shrink_as_the_layers_read_grow(cells, n_layers, calls, last):
+    """At B=256 with the default budget: 64 prompts per call on 32 layers, 25 on 80 (a final call
+    of 6), 16 on 126, and one prompt per call once a prompt's layers alone exceed the budget."""
+    rows = torch.arange(n_layers * 256, dtype=torch.float).reshape(n_layers, 256, 1)
+    sizes = []
+
+    def decode(flat):
+        sizes.append(len(flat))
+        return flat * 2
+
+    out = cells._decode_chunked(rows, decode)
+    assert torch.equal(out, rows * 2)
+    assert len(sizes) == calls and sizes[-1] == last * n_layers
+    assert max(sizes) <= max(cells.READOUT_ROW_BUDGET, n_layers)
