@@ -13,7 +13,7 @@ images:
   0-28-0: {VLLM_IMAGE: vllm/vllm-openai:v0.28.0}
   # the SOMNA paper branch (khaiwang/nnsight `paper`, which requires vllm>=0.33,<0.34)
   paper: {VLLM_IMAGE: vllm/vllm-openai:v0.33.0, NNSIGHT_REPO: "https://github.com/khaiwang/nnsight.git",
-          NNSIGHT_REF: 0cd64368ddcf1cf74c42346ebdc887b9faf2d665}
+          NNSIGHT_REF: 55bb72975be09d9f809967a272b96e14de749341}
 configs:
   default:
     image: default
