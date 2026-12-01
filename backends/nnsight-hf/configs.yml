@@ -19,6 +19,7 @@ configs:
   # the sdpa config with eager attention, the only HF kernel that returns attention weights: the
   # attention_pattern reference
   eager: {image: default, options: {<<: *sdpa, attn_implementation: eager}}
+  eager/gpu2: {image: default, options: {<<: *sdpa, attn_implementation: eager, device_map: auto}, gpus: 2}
   0-7: {image: 0-7, options: *sdpa}
   0-7/gpu4: {image: 0-7, options: {<<: *sdpa, device_map: auto}, gpus: 4}
   0-8-1: {image: 0-8-1, options: *sdpa}

@@ -535,12 +535,13 @@ def _load_regimes(workload: Workload, load):
 
 
 def instantiate(workload: Workload, model, *, data=None, size=None, regimes=None,
-                realizations="default", warmup=None, n_trials=None, loads=()):
+                realizations="default", warmup=None, n_trials=None, loads=(), new_tokens=None):
     """Resolve `workload` on `model` (an isb.models.Model or its key). Returns the CellConfig and
     the rows the model cannot express, as [{"label", "reason"}]. `data` (a DataRef) rebinds every
     regime's source, `size` resizes each regime's default source, `regimes` keeps a subset of kinds,
-    and `loads` (Offline / Concurrent / Open) adds the load-pattern regimes derived from the workload's
-    own; a load the workload cannot take is reported as a skipped row."""
+    `loads` (Offline / Concurrent / Open) adds the load-pattern regimes derived from the workload's
+    own; a load the workload cannot take is reported as a skipped row. `new_tokens` sets the decode
+    length of every regime that decodes."""
     from ..models import MODELS
 
     if isinstance(model, str):
@@ -575,6 +576,12 @@ def instantiate(workload: Workload, model, *, data=None, size=None, regimes=None
         if reason is not None:
             skipped.append({"label": f"[{type(load).__name__.lower()} load]", "reason": reason})
         kept += [r for r in derived if regimes is None or r.kind in regimes]
+    if new_tokens is not None:
+        decoding = [r for r in kept if r.new_tokens]
+        if not decoding:
+            raise ValueError(f"workload {workload.name!r} has no decoding regime to set new_tokens on")
+        for r in decoding:
+            r.new_tokens = new_tokens
     if not kept:                # e.g. a load pattern the workload cannot take, and no other regime
         reasons = "".join(f"; {row['reason']}" for row in skipped if row["label"].endswith(" load]"))
         raise NotApplicable(f"workload {workload.name!r} has none of the regimes {sorted(regimes)}{reasons}")

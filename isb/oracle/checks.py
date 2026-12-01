@@ -49,18 +49,22 @@ def stop_tokens(tokenizer, repo):
 
 
 def _gaps(logits, tokens, stops):
-    """Each token's logit below the top logit, and that top: over the whole vocabulary for a stop
-    token, and over the other tokens for any other token, since an engine holding a generation to
-    its minimum length samples with the stop tokens masked."""
+    """Each token's logit below the top logit, that top, and the token a greedy engine picks there
+    (the first index holding the top): over the whole vocabulary for a stop token, and over the
+    other tokens for any other token, since an engine holding a generation to its minimum length
+    samples with the stop tokens masked."""
     import torch
 
-    top = logits.max(-1).values
+    top, pick = logits.max(-1)
     stops = [i for i in stops if i < logits.shape[-1]]
     if stops:
         masked = logits.clone()
         masked[..., stops] = -torch.inf
-        top = torch.where(torch.isin(tokens, torch.tensor(stops)), top, masked.max(-1).values)
-    return top - logits.gather(-1, tokens[..., None]).squeeze(-1), top
+        is_stop = torch.isin(tokens, torch.tensor(stops))
+        masked_top, masked_pick = masked.max(-1)
+        top = torch.where(is_stop, top, masked_top)
+        pick = torch.where(is_stop, pick, masked_pick)
+    return top - logits.gather(-1, tokens[..., None]).squeeze(-1), top, pick
 
 
 def tokens_match(timed, checked, stops=()):
@@ -72,7 +76,7 @@ def tokens_match(timed, checked, stops=()):
     logits = checked.reshape(len(tokens), -1).float()
     if int(tokens.max()) >= logits.shape[-1] or not bool(logits.isfinite().all()):
         return False, {"tokens_matched": None, "max_gap": None, "units": len(tokens)}
-    gap, top = _gaps(logits, tokens, stops)
+    gap, top, _ = _gaps(logits, tokens, stops)
     return bool((gap <= NEAR_TIE * top.abs()).all()), {
         "tokens_matched": float((gap == 0).float().mean()), "max_gap": float(gap.max()),
         "units": len(tokens)}
@@ -82,7 +86,9 @@ def generated_tokens_match(timed, checked, stops=()):
     """A timed generation's tokens `[steps, B, 1]` against the check call's per-step logits
     `[steps, B, vocab]`: per unit, each step's token is the check's argmax (as `tokens_match`
     takes it) up to the first step where it is not, whose token must be within NEAR_TIE of the
-    top logit; after that step the two calls continue different prefixes and are not compared."""
+    top logit; after that step the two calls continue different prefixes and are not compared. A
+    token exactly tied with the top that is not the check's own greedy pick (the first index
+    holding the top) is such a step."""
     import torch
 
     steps, units = checked.shape[0], checked.shape[-2]
@@ -90,8 +96,8 @@ def generated_tokens_match(timed, checked, stops=()):
     logits = checked.reshape(steps, units, -1).float()
     if int(tokens.max()) >= logits.shape[-1] or not bool(logits.isfinite().all()):
         return False, {"steps_matched": None, "max_gap": None, "units": units}
-    gap, top = _gaps(logits, tokens, stops)                              # [steps, B]
-    flipped = gap > 0
+    gap, top, pick = _gaps(logits, tokens, stops)                        # [steps, B]
+    flipped = tokens != pick
     flips = flipped.any(0)
     first = torch.where(flips, flipped.int().argmax(0), torch.full((units,), steps - 1))
     compared = torch.arange(steps)[:, None] <= first[None, :]            # up to the first flip

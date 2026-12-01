@@ -94,6 +94,22 @@ def test_a_workload_left_with_no_regime_is_skipped_with_the_load_reason():
     assert whole["case"] == "das/gpt2" and "its load patterns: none" in whole["reason"]
 
 
+def test_an_entry_keeps_only_its_labelled_rows_and_sets_the_decode_length():
+    steer = "add toward ' Rome' at half depth, every step, scaled by each token's norm"
+    specs, _ = cases([Entry(("gen_steering",), ("gpt2",), labels=(steer,), new_tokens=5),
+                      Entry(("logit_lens",), ("gpt2",), labels=("every layer, last token",))])
+    assert [(s.name, [t.label for t in s.tasks]) for s in specs] == [
+        ("gen_steering/gpt2", [steer]), ("logit_lens/gpt2", ["every layer, last token"])]
+    assert [r.new_tokens for r in specs[0].regimes] == [5]
+    with pytest.raises(ValueError, match="names rows none of its cases has"):
+        cases([Entry(("gen_steering", "logit_lens"), ("gpt2",),
+                     labels=(steer, "every layer, last token", "a row nobody has"))])
+    with pytest.raises(ValueError, match="keeps no row of logit_lens/gpt2"):
+        cases([Entry(("gen_steering", "logit_lens"), ("gpt2",), labels=(steer,))])
+    with pytest.raises(ValueError, match="no decoding regime"):
+        cases([Entry(("logit_lens",), ("gpt2",), new_tokens=5)])
+
+
 def test_regime_names_and_validation():
     assert ExecutionRegime("offline", ["a"], batch_size=None).name == "offline/all"
     assert ExecutionRegime("concurrent", ["a"], concurrency=16).name == "concurrent/c16"

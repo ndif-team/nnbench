@@ -20,7 +20,9 @@ class Entry:
     Concurrent / Open) derived from each workload's own regimes, for the workloads
     that declare the pattern. `split_rows` runs each row as a case of its own, so each row gets
     its own job and engine: a system that builds its engine from the locations a case touches
-    (nnsight's `taps`) then serves exactly that row's."""
+    (nnsight's `taps`) then serves exactly that row's. `labels` keeps only the rows with those
+    labels, each of which some workload of the entry must have; `new_tokens` sets the decode length
+    of every generation regime."""
     workloads: tuple
     models: tuple
     size: int | None = None
@@ -28,6 +30,8 @@ class Entry:
     regimes: tuple | None = None
     loads: tuple = ()
     split_rows: bool = False
+    labels: tuple | None = None
+    new_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,19 @@ _NNSIGHT = ("nnsight-hf/default", "nnsight-vllm/default")
 # TransformerLens 0.20.2, nnsight 0.8.1 0.27.1, interp-engine 0.28.0), compiled and eager.
 _FLOORS = {version: (f"vllm-plain/{version}", f"vllm-plain/{version}/eager")
            for version in ("0-19-1", "0-20-2", "0-27-1", "0-28-0")}
+
+# The rows the SOMNA figures plot (nnsight-paper docs/evaluation-plan.md, Figs. 6 to 8)
+_W1_STEER = "add toward ' Rome' at half depth, every step, scaled by each token's norm"
+_W2_HARVEST = "half depth residual stream, all valid tokens"
+_W2_HARVEST_ALL = "every layer residual stream, all valid tokens"
+_W3_LENS = "every layer, last token"
+_W5_MONITOR = "probe at 0.35 depth, steer flagged requests at 0.65 depth, half flagged"
+_W5_READOUT = "probe at 0.35 depth, steer flagged requests at 0.65 depth, none flagged"
+# Open-loop arrival rates at 0.1, 0.25, 0.5, 0.75 and 1.0 of plain vLLM 0.33.0's saturated
+# throughput on Llama-3.1-70B over four GPUs (offline B=256, run 20261201T023413Z-a6ee3071): about
+# 600 req/s for an 8-token generation and 1,000 req/s for a prefill-only read.
+_GEN_RATES = (60, 150, 300, 450, 600)
+_READ_RATES = (100, 250, 500, 750, 1000)
 
 SUITES = {s.name: s for s in (
     # gpt2 + SmolLM2-135M: every workload on one modest GPU, with every realization the nnsight
@@ -252,17 +269,19 @@ SUITES = {s.name: s for s in (
                     "transformer-lens-vllm/opt", "interp-engine-vllm/default",
                     "interp-engine-vllm/static", *(b for floors in _FLOORS.values() for b in floors)),
           reference="nnsight-hf/0-8-1", timeout=3600),
-    # SOMNA evaluation (nnsight-paper docs/evaluation-plan.md). Every backend list puts the
-    # baselines first: the reference, the external systems, then the plain vLLM release each of
-    # them runs on (compiled and eager), and nnsight's paper branch last (`*/opt/taps`: SOMNA with
-    # declared taps; the trace configs: SOMNA dynamic). Every config runs bf16 with prefix caching
-    # off; scripts/run_somna_baselines.py runs these suites in that order and checks both.
-    # EQ1 offline batch sweep on the Llama-3.1 dense ladder: decode steering (W1), harvesting (W2),
-    # the logit lens (W3) and the conditional monitor (W5), B from 1 to 256.
+    # SOMNA evaluation (nnsight-paper docs/evaluation-plan.md): each suite runs only the rows its
+    # figure or table plots. Every backend list puts the baselines first: the reference, the
+    # external systems, then the plain vLLM release each of them runs on (compiled and eager), and
+    # nnsight's paper branch last (`*/opt/taps`: SOMNA with declared taps; the trace configs: SOMNA
+    # dynamic). Every config runs bf16 with prefix caching off; scripts/run_somna_baselines.py runs
+    # these suites in that order and checks both.
+    # EQ1 offline batch sweep on the Llama-3.1 dense ladder (Fig. 6 rows 1 and 3): decode steering
+    # (W1), harvesting (W2), the logit lens (W3) and the conditional monitor (W5), B from 1 to 256.
     *(Suite(f"somna-eq1-offline-{size}",
             entries=(Entry(("gen_steering", "activation_harvest", "logit_lens",
                             "conditional_gen_monitor"), (model,), regimes=("offline",),
-                           loads=(Offline(256, (1, 16, 64, 256)),)),),
+                           loads=(Offline(256, (1, 16, 64, 256)),),
+                           labels=(_W1_STEER, _W2_HARVEST, _W3_LENS, _W5_MONITOR)),),
             backends=(f"nnsight-hf/0-8-1{hf}", f"vllm-lens/1-3-0/opt{tp}",
                       f"interp-engine-vllm/1-14-3/static/sites{tp}",
                       f"vllm-plain/0-30-0{tp}", f"vllm-plain/0-30-0/eager{tp}",
@@ -273,28 +292,32 @@ SUITES = {s.name: s for s in (
       for size, model, tp, hf in (("8b", "llama3.1-8b", "", ""),
                                   ("70b", "llama3.1-70b", "/tp4", "/tp4"),
                                   ("405b", "llama3.1-405b-fp8", "/tp8", "/tp8"))),
-    # EQ1 online open-loop Poisson serving on Llama-3.1-70B over four GPUs, the AsyncLLM configs.
-    # The rates are absolute; the plan's normalized load divides them by plain vLLM's sustainable
-    # rate, measured in the same run. activation_harvest has no single-unit regime to derive the
-    # open pattern from, so it is left out.
+    # EQ1 online open-loop Poisson serving on Llama-3.1-70B over four GPUs (Fig. 6 row 2), the
+    # AsyncLLM configs, at the _GEN_RATES / _READ_RATES loads. Correctness is scored in
+    # somna-eq1-offline-70b, so there is no reference. activation_harvest has no single-unit regime
+    # to derive the open pattern from, so it is left out.
     Suite("somna-eq1-online-70b",
-          entries=(Entry(("gen_steering", "logit_lens", "conditional_gen_monitor"),
-                         ("llama3.1-70b",), regimes=("open",),
-                         loads=(Open(128, (1, 2, 4, 8, 16, 32)),)),),
-          backends=("nnsight-hf/0-8-1/tp4", "vllm-lens/1-3-0/opt/async/tp4",
-                    "interp-engine-vllm/1-14-3/static/sites/tp4",
+          entries=(Entry(("gen_steering", "conditional_gen_monitor"), ("llama3.1-70b",),
+                         regimes=("open",), loads=(Open(256, _GEN_RATES, passes=2),),
+                         labels=(_W1_STEER, _W5_MONITOR)),
+                   Entry(("logit_lens",), ("llama3.1-70b",), regimes=("open",),
+                         loads=(Open(256, _READ_RATES, passes=2),), labels=(_W3_LENS,))),
+          backends=("vllm-lens/1-3-0/opt/async/tp4", "interp-engine-vllm/1-14-3/static/sites/tp4",
                     "vllm-plain/0-30-0/tp4", "vllm-plain/0-28-0/tp4", "vllm-plain/0-33-0/tp4",
                     "vllm-plain/0-33-0/eager/tp4",
                     "nnsight-vllm/paper/async/opt/taps/tp4", "nnsight-vllm/paper/async/tp4"),
-          reference="nnsight-hf/0-8-1/tp4", timeout=14400),
-    # EQ2 site-level coalescing on Llama-3.1-8B, nnsight's paper engines with and without it
-    # (NNSIGHT_VLLM_COALESCE=0) against plain vLLM 0.33.0: the logit lens and harvesting in
-    # prefill, the conditional monitor in decode. Scored for equivalence against the coalescing
-    # trace engine: coalescing must not change what a request reads.
+          reference=None, timeout=14400),
+    # EQ2 site-level coalescing on Llama-3.1-8B (Fig. 7), nnsight's paper engines with and without
+    # it (NNSIGHT_VLLM_COALESCE=0) against plain vLLM 0.33.0: (a) the logit lens and (b) the
+    # every-layer harvest in prefill, (c) the monitor's per-step readout with no request flagged and
+    # (d) the full monitor in decode. Scored for equivalence against the coalescing trace engine:
+    # coalescing must not change what a request reads.
     Suite("somna-eq2-coalesce",
-          entries=(Entry(("logit_lens", "activation_harvest", "conditional_gen_monitor"),
-                         ("llama3.1-8b",), regimes=("offline",),
-                         loads=(Offline(256, (1, 16, 64, 256)),)),),
+          entries=(Entry(("logit_lens", "conditional_gen_monitor"), ("llama3.1-8b",),
+                         regimes=("offline",), loads=(Offline(256, (1, 16, 64, 256)),),
+                         labels=(_W3_LENS, _W5_READOUT, _W5_MONITOR)),
+                   Entry(("activation_harvest_layers",), ("llama3.1-8b",), regimes=("offline",),
+                         loads=(Offline(256, (1, 16, 64, 256)),), labels=(_W2_HARVEST_ALL,))),
           backends=("nnsight-vllm/paper", "vllm-plain/0-33-0", "vllm-plain/0-33-0/eager",
                     "nnsight-vllm/paper/no-coalesce", "nnsight-vllm/paper/opt/taps/no-coalesce",
                     "nnsight-vllm/paper/opt/taps"),
@@ -304,42 +327,59 @@ SUITES = {s.name: s for s in (
     # at B=64 and 256, with and without coalescing.
     Suite("somna-eq2-probes",
           entries=(Entry(("probe_readout",), ("llama3.1-8b",), regimes=("offline",),
-                         loads=(Offline(256, (64, 256)),)),),
+                         loads=(Offline(256, (64, 256)),),
+                         labels=("16,384-feature SAE encoder, last token",
+                                 "2-way linear probe averaged over the token span (EMA, decay 0.9)",
+                                 "multi-head attention-pool probe over the token span (8 heads)")),),
           backends=("nnsight-vllm/paper", "vllm-plain/0-33-0", "nnsight-vllm/paper/no-coalesce"),
           reference="nnsight-vllm/paper", comparison="equivalence", timeout=7200),
-    # EQ3 tensor parallelism on Llama-3.1-70B: the same cells over four and eight GPUs, scored for
-    # equivalence against four.
+    # EQ3 tensor parallelism on Llama-3.1-70B (inline check): the same rows over four and eight
+    # GPUs, scored for equivalence against four.
     Suite("somna-eq3-tp",
           entries=(Entry(("logit_lens", "gen_steering", "conditional_gen_monitor"),
-                         ("llama3.1-70b",), size=32),),
+                         ("llama3.1-70b",), size=32,
+                         labels=(_W3_LENS, _W1_STEER, _W5_MONITOR)),),
           backends=("nnsight-vllm/paper/opt/taps/tp4", "vllm-plain/0-33-0/tp4",
                     "vllm-plain/0-33-0/tp8", "nnsight-vllm/paper/opt/taps/tp8"),
           reference="nnsight-vllm/paper/opt/taps/tp4", comparison="equivalence", timeout=7200),
-    # EQ3 pipeline parallelism on Llama-3.1-70B (PP=2 x TP=4, PP=4 x TP=2): stage-local decode
-    # steering, multi-stage harvesting, and the conditional monitor's cross-stage (layer 10 -> 20,
-    # 10 -> 50) and remote-head (10 -> head -> 14) rows; vLLM-Lens is the PP-capable baseline.
+    # EQ3 pipeline parallelism on Llama-3.1-70B (Fig. 8, PP=2 x TP=4 and PP=4 x TP=2): stage-local
+    # decode steering, multi-stage harvesting, and the monitor's cross-stage (layer 10 -> 20) and
+    # remote-head (10 -> head -> 14) rows over 64 decode steps; vLLM-Lens is the PP-capable baseline.
     Suite("somna-eq3-pp",
-          entries=(Entry(("gen_steering", "activation_harvest", "conditional_gen_monitor"),
-                         ("llama3.1-70b",), size=32),),
+          entries=(Entry(("gen_steering", "activation_harvest"), ("llama3.1-70b",), size=32,
+                         labels=(_W1_STEER, _W2_HARVEST)),
+                   Entry(("conditional_gen_monitor",), ("llama3.1-70b",), size=32, new_tokens=64,
+                         labels=("probe at 1/8 depth, steer at 1/4 depth, half flagged",
+                                 "logit-lens condition at 1/8 depth, steer at 0.175 depth, "
+                                 "half flagged"))),
           backends=("vllm-lens/1-3-0/opt/pp2-tp4", "vllm-lens/1-3-0/opt/pp4-tp2",
                     "vllm-plain/0-30-0/pp2-tp4", "vllm-plain/0-30-0/pp4-tp2",
                     "vllm-plain/0-33-0/pp2-tp4", "vllm-plain/0-33-0/eager/pp2-tp4",
                     "vllm-plain/0-33-0/pp4-tp2", "vllm-plain/0-33-0/eager/pp4-tp2",
                     "nnsight-vllm/paper/opt/taps/pp2-tp4", "nnsight-vllm/paper/opt/taps/pp4-tp2"),
           reference=None, timeout=10800),
-    # EQ4 kernel slices on one GPU: FlashAttention (Llama-3.1-8B) and MLA (DeepSeek-V2-Lite)
-    # attention probabilities, Gated DeltaNet (Qwen3.5-4B) and Mamba-2 (Nemotron 3 Nano 4B)
-    # recurrent states, and DeepSeek-V2-Lite's routed experts. The reference is the paper engine in
-    # fp32; HF with eager attention is the eager-kernel comparison and vLLM-Lens 1.3.0 / vLLM-Hook's
-    # Q/K worker the out-of-kernel recomputation.
+    # EQ4 kernel slices (Table 3) on one GPU: FlashAttention (Llama-3.1-8B) and FlashAttention MLA
+    # (DeepSeek-V2-Lite) attention probabilities. The reference is the paper engine in fp32; HF
+    # with eager attention is the eager-kernel comparison and vLLM-Lens 1.3.0 / vLLM-Hook's Q/K
+    # worker the out-of-kernel recomputation.
     Suite("somna-eq4-kernels",
-          entries=(Entry(("attention_slice",), ("llama3.1-8b", "deepseek-v2-lite")),
-                   Entry(("recurrent_state_slice",), ("qwen3.5-4b", "nemotron3-nano-4b")),
-                   Entry(("moe_expert_slice",), ("deepseek-v2-lite",))),
+          entries=(Entry(("attention_slice",), ("llama3.1-8b", "deepseek-v2-lite")),),
           backends=("nnsight-vllm/paper/fp32", "nnsight-hf/eager", "vllm-lens/1-3-0",
                     "vllm-hook/qk", "vllm-plain/0-30-0", "vllm-plain/0-19-1",
                     "vllm-plain/0-33-0", "vllm-plain/0-33-0/eager", "nnsight-vllm/paper"),
           reference="nnsight-vllm/paper/fp32", timeout=7200),
+    # EQ4 kernel slices (Table 3) of the hybrid MoE models: Gated DeltaNet (Qwen3.5-35B-A3B) and
+    # Mamba-2 (Nemotron 3 Nano 30B-A3B) recurrent states, and Qwen3.5-35B-A3B's fused-MoE expert
+    # activation. 34.7B and 31.6B bf16 parameters (69 and 63 GB) leave too little of one GPU's
+    # 0.85 share for activations, so bf16 runs over two GPUs and the fp32 reference over four.
+    Suite("somna-eq4-kernels-hybrid",
+          entries=(Entry(("recurrent_state_slice",), ("qwen3.5-35b-a3b", "nemotron3-nano-30b")),
+                   Entry(("moe_expert_slice",), ("qwen3.5-35b-a3b",),
+                         labels=("top-1 routed expert activation, last token",))),
+          backends=("nnsight-vllm/paper/fp32/tp4", "nnsight-hf/eager/gpu2", "vllm-lens/1-3-0/tp2",
+                    "vllm-plain/0-30-0/tp2", "vllm-plain/0-33-0/tp2", "vllm-plain/0-33-0/eager/tp2",
+                    "nnsight-vllm/paper/tp2"),
+          reference="nnsight-vllm/paper/fp32/tp4", timeout=7200),
 )}
 
 
@@ -387,6 +427,7 @@ def cases(entries, realizations="default", labels=None):
 
     specs, skipped, seen, used = [], [], set(), set()
     for entry in entries:
+        entry_used = set()
         for workload in entry.workloads:
             if workload not in WORKLOADS:
                 raise ValueError(f"unknown workload {workload!r}; available: {', '.join(WORKLOADS)}")
@@ -396,11 +437,22 @@ def cases(entries, realizations="default", labels=None):
                 try:
                     spec, rows = instantiate(WORKLOADS[workload], model, data=parse_data(entry.data),
                                              size=entry.size, regimes=entry.regimes,
-                                             realizations=realizations, loads=entry.loads)
+                                             realizations=realizations, loads=entry.loads,
+                                             new_tokens=entry.new_tokens)
                 except NotApplicable as reason:
                     skipped.append({"case": f"{workload}/{model}", "label": "*", "reason": str(reason)})
                     continue
                 skipped += [{"case": spec.name, **row} for row in rows]
+                if entry.labels is not None:
+                    kept = [task for task in spec.tasks if task.label in entry.labels]
+                    inexpressible = {row["label"] for row in rows} & set(entry.labels)
+                    entry_used.update({task.label for task in kept} | inexpressible)
+                    if not kept and inexpressible:
+                        continue                # its rows are reported as skipped above
+                    if not kept:
+                        raise ValueError(f"the suite entry keeps no row of {spec.name}; its rows: "
+                                         + "; ".join(task.label for task in spec.tasks))
+                    spec = dataclasses.replace(spec, tasks=kept)
                 if labels is not None:
                     kept = [task for task in spec.tasks if task.label in labels]
                     if not kept:
@@ -416,6 +468,9 @@ def cases(entries, realizations="default", labels=None):
                         raise ValueError(f"case {one.name} is selected twice")
                     seen.add(key)
                     specs.append(one)
+        if entry.labels is not None and set(entry.labels) - entry_used:
+            raise ValueError(f"suite entry {entry.workloads} names rows none of its cases has: "
+                             f"{sorted(set(entry.labels) - entry_used)}")
     if labels is not None and set(labels) - used:
         raise ValueError(f"--labels names rows no case has: {sorted(set(labels) - used)}")
     if not specs:

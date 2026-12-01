@@ -1672,7 +1672,10 @@ citing the old names with their run directories.
 `Workload` and `instantiate` beside `CellConfig` in `isb/sweep/spec.py`; `isb/specs/` is removed.
 Out of scope here: the construct probes and `scripts/perf.py`, which keep their own entry points. The SOMNA
 evaluation's `somna-eq*` suites run through `bench.py` (`scripts/run_somna_baselines.py` orders
-EQ1-EQ3 baselines first and checks bf16 and prefix caching off); its EQ5 measurements (decode
+EQ1-EQ3 baselines first and checks bf16 and prefix caching off). A suite entry may keep only some
+rows (`labels`, each of which one of its workloads must have) and set the decode length of every
+generation regime (`new_tokens`); the SOMNA suites use both to run only the rows their figures and
+table plot. Its EQ5 measurements (decode
 TPOT against tapped layers, salted prefix-cache TTFT and pollution, AST instrumentation, mixed
 traffic) need engine options and request mixes no cell expresses, so `scripts/somna_eq5.py` runs
 them directly on the paper image, one container per engine.

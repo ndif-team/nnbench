@@ -102,20 +102,52 @@ def _final_logits(model, ids, specs=None):
     return model.engine.decode_residuals(last).float()
 
 
+# Prompts decoded per unembed, the bound interp-engine's own lens read-out keeps on its vocab-sized
+# intermediate (lens_stream.py, `READOUT_CHUNK`: positions x n_layers rows per decode)
+READOUT_CHUNK = 8
+
+
+def _decode_chunked(rows, decode):
+    """`decode` over `[n_layers, B, d]` rows READOUT_CHUNK prompts at a time, joined on the unit
+    axis: `[n_layers, B, ...]`."""
+    n_layers, d = rows.shape[0], rows.shape[-1]
+    return torch.cat([decode(part.reshape(-1, d)).reshape(n_layers, part.shape[1], -1)
+                      for part in rows.split(READOUT_CHUNK, dim=1)], dim=1)
+
+
+async def _lens_top1(engine, ids, layers):
+    """One request's top-1 token at every layer of its last prompt position, `[n_layers, 1]`:
+    `generate_with_lens` read from the last prompt position (`skip_before`) with nothing generated,
+    the documented lens serving path, which reads out in the worker where the rows were captured."""
+    from interp_engine import LensSpec
+
+    steps = [step async for step in engine.generate_with_lens(
+        ids, [LensSpec(list(layers))], top_n=1, max_tokens=0, skip_before=len(ids) - 1)]
+    if len(steps) != 1:
+        raise RuntimeError(f"a last-position lens read returned {len(steps)} positions")
+    return steps[0].top_ids[0]
+
+
 @cell("logit_lens", family="llama", backend="interp_engine")
 def logit_lens(be, model, units, *, layers="all", check=False):
-    """Each layer's `resid_post` at every prompt's last token decoded in the worker: a timed call
-    uses `decode_residuals_topk(..., top_n=1)` so only `[n_layers, B, 1]` top-1 token ids cross
-    `collective_rpc` (`vllm_backend.py`, `decode_residuals_topk`), while a check call returns the
-    full `[n_layers, B, vocab]` logits in fp32 via `decode_residuals`."""
+    """Each layer's `resid_post` at every prompt's last token decoded in the worker. A timed call
+    returns `[n_layers, B, 1]` top-1 token ids: on 1.14.3 `generate_with_lens`, one request per
+    prompt, and on 1.12.0 (which has none) `decode_residuals_topk` over the captured rows. A check
+    call returns the full `[n_layers, B, vocab]` logits in fp32 via `decode_residuals`. Both decode
+    READOUT_CHUNK prompts per unembed, as the engine's lens read-out does."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
-    rows = _rows(model, _ids(model, units), idx)                               # [n_layers, B, d]
-    flat = rows.reshape(-1, rows.shape[-1])
+    ids = _ids(model, units)
+    engine = model.engine.model
+    if not check and _BLOCKS:
+        read = sorted(set(idx))                               # a LensSpec's layers ascend, once each
+        tops = _gather(model, [_lens_top1(engine, row, read) for row in ids])   # [n_read, 1] each
+        return torch.stack(tops, dim=1)[[read.index(i) for i in idx]]
+    rows = _rows(model, ids, idx)                                              # [n_layers, B, d]
     if check:
-        return model.engine.decode_residuals(flat).float().reshape(len(idx), len(units), -1)
-    top_idx, _ = model.engine.runner.run(model.engine.model.decode_residuals_topk(flat, top_n=1))
-    return top_idx.reshape(len(idx), len(units), 1)
+        return _decode_chunked(rows, lambda flat: model.engine.decode_residuals(flat).float())
+    return _decode_chunked(rows, lambda flat: model.engine.runner.run(
+        engine.decode_residuals_topk(flat, top_n=1))[0])
 
 
 def _jlens_maps(model, transport, d):

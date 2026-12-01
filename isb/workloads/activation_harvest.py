@@ -37,4 +37,5 @@ activation_harvest_layers = Workload(
                    ("every layer", FirstLayers(1.0)))),
     regimes=(Regime("interactive", DataRef("wikitext", 16)), Regime("batched", DataRef("wikitext", 16))),
     baseline={"export": False},
+    load_patterns=("offline",),     # a corpus-scale harvest of every layer
 )

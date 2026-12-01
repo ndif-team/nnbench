@@ -32,6 +32,23 @@ def test_generated_tokens_are_compared_up_to_the_first_flip():
     assert not generated_tokens_match(torch.tensor([0, 2, 0])[:, None, None], logits)[0]
 
 
+def test_an_exact_bf16_tie_resolved_to_the_runner_up_ends_the_comparison():
+    """Where the check's top two logits are exactly equal in bf16 and the timed call took the tied
+    token the check's greedy pick did not, the two calls continue different prefixes from that
+    step: later steps, far from the check's argmax, are not compared."""
+    logits = torch.tensor([[0.0, 30.0, 2.0, 1.0],
+                           [0.0, 0.0, 12.5, 12.5],     # step 1: tokens 2 and 3 tie exactly
+                           [40.0, 0.0, 0.0, 1.0],
+                           [40.0, 0.0, 0.0, 1.0]], dtype=torch.bfloat16).float()[:, None, :]
+    timed = torch.tensor([1, 3, 3, 3])[:, None, None]  # the runner-up, then a different prefix
+    passed, metrics = generated_tokens_match(timed, logits)
+    assert passed and metrics["max_gap"] == 0.0
+    assert abs(metrics["steps_matched"] - 1 / 4) < 1e-6
+    # the check's own pick at the tie keeps comparing, and its later steps must then match
+    assert not generated_tokens_match(torch.tensor([1, 2, 3, 3])[:, None, None], logits)[0]
+    assert generated_tokens_match(torch.tensor([1, 2, 0, 0])[:, None, None], logits)[0]
+
+
 def test_a_token_sampled_with_the_stop_tokens_masked_matches_the_best_other_token():
     """An engine holding a generation to its minimum length masks the stop tokens: where a stop
     token tops the check logits, the timed token is the best other one. Without the stop tokens

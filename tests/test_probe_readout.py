@@ -236,13 +236,13 @@ def test_residual_readout_and_its_suites_keep_their_rows():
         name.startswith("probe_readout") for name in volume)
 
 
-def test_eq2_probe_suite_runs_every_operator_at_b64_and_b256_with_and_without_coalescing():
+def test_eq2_probe_suite_runs_the_sae_and_span_probes_at_b64_and_b256_with_and_without_coalescing():
     specs = suite_cases("somna-eq2-probes")
     assert {s.name for s in specs} == {"probe_readout/llama3.1-8b"}
     assert {"nnsight-vllm/paper", "nnsight-vllm/paper/no-coalesce"} <= set(
         SUITES["somna-eq2-probes"].backends)
     operators = {t.params["operator"] for s in specs for t in s.tasks}
-    assert operators == {"linear", "sae", "ema", "attention_pool"}
+    assert operators == {"sae", "ema", "attention_pool"}
     sizes = {r.batch_size for s in specs for r in s.regimes}
     assert sizes == {64, 256}
 

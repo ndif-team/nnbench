@@ -13,7 +13,7 @@ images:
   0-28-0: {VLLM_IMAGE: vllm/vllm-openai:v0.28.0}
   # the SOMNA paper branch (khaiwang/nnsight `paper`, which requires vllm>=0.33,<0.34)
   paper: {VLLM_IMAGE: vllm/vllm-openai:v0.33.0, NNSIGHT_REPO: "https://github.com/khaiwang/nnsight.git",
-          NNSIGHT_REF: 55bb72975be09d9f809967a272b96e14de749341}
+          NNSIGHT_REF: 4bd56412fea0dd17c9cad0a04b8a463f35761fd6}
 configs:
   default:
     image: default
@@ -61,7 +61,9 @@ configs:
   # the paper engines with site-level coalescing off (`coalesce: false`, backend.py)
   paper/no-coalesce: {image: paper, options: {<<: *base, coalesce: false}}
   paper/opt/taps/no-coalesce: {image: paper, options: {<<: *base, mode: opt, taps: auto, coalesce: false}}
+  paper/tp2: {image: paper, options: {<<: *base, tensor_parallel_size: 2}, gpus: 2}
   paper/tp4: {image: paper, options: {<<: *base, tensor_parallel_size: 4}, gpus: 4}
+  paper/fp32/tp4: {image: paper, options: {<<: *base, dtype: float32, tensor_parallel_size: 4}, gpus: 4}
   paper/tp8: {image: paper, options: {<<: *base, tensor_parallel_size: 8}, gpus: 8}
   paper/pp2-tp4: {image: paper, options: {<<: *base, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
   paper/pp4-tp2: {image: paper, options: {<<: *base, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
