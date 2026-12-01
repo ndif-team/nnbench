@@ -1562,6 +1562,16 @@ reserved (`--gpu N` plus the next `gpus - 1` indices). Nothing is loaded from ou
 directory (`isb/jobs/layout.py`). The nnsight systems keep their 0.7+ cells in
 `isb/methodologies/` (the `hf` / `vllm_async` registrations shared with the tests).
 
+**DMI-Lib** (`backends/dmi-lib`, added 2026-12-01) runs DMI 1.2.0 with DMI-vLLM-Integration on
+vLLM 0.27.1 (V1 model runner, chunked prefill off, the options of `vllm-plain/0-27-1`) and has one
+cell, `activation_harvest`. Its capture sites are fixed at engine load: the worker subclasses DMI's
+V1 worker, suppresses its self-attach and calls `attach_config` with the `LayerSelection` covering
+the layers the case harvests (the stream after layer L is DMI's `resid_pre` at L + 1, after the last
+layer its `resid_final`), so `engine_signature` splits sessions by harvested layers. DMI persists
+only through ClickHouse, so each engine starts a local ClickHouse server with its data under
+`/dev/shm` and stops it at teardown; the timed call includes waiting for each request's rows to
+land and reading them back, and `between_calls` truncates the table outside the timer.
+
 Job directories mirror the name (`experiments/<id>/<system>/<config>/`). Saved runs were renamed to
 the new names by a one-time migration (`scripts/migrate_backend_names.py`, in the history up to
 tag `paper-eval-v1`); interface names inside artifacts (`hf`,

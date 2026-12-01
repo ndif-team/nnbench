@@ -351,7 +351,7 @@ _OP_INTROS = {
     "qk": "Capture Q and K at the footprint's layers.",
 }
 _SYSTEM_LABELS = {"pure_vllm": "pure vLLM (baseline)", "nnsight_vllm": "nnsight",
-                  "vllm_lens": "vllm-lens", "vllm_hook": "vllm-hook",
+                  "vllm_lens": "vllm-lens", "vllm_hook": "vllm-hook", "dmi_lib": "dmi-lib",
                   "native_eagle": "native Eagle"}
 
 

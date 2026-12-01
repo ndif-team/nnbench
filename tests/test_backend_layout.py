@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from isb.jobs import apptainer, entry, layout  # noqa: E402
 
 BACKENDS = layout.ROOT / "backends"
-SYSTEMS = {"interp-engine-vllm", "nnsight-hf", "nnsight-vllm", "transformer-lens-vllm", "vllm-hook",
+SYSTEMS = {"dmi-lib", "interp-engine-vllm", "nnsight-hf", "nnsight-vllm", "transformer-lens-vllm", "vllm-hook",
            "vllm-lens", "vllm-plain"}
 
 

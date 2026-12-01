@@ -56,9 +56,17 @@ _NNSIGHT = ("nnsight-hf/default", "nnsight-vllm/default")
 _FLOORS = {version: (f"vllm-plain/{version}", f"vllm-plain/{version}/eager")
            for version in ("0-19-1", "0-20-2", "0-27-1", "0-28-0")}
 
+
+
+def _dmi_with_floor(tp):
+    """DMI-Lib 1.2.0 and the plain vLLM release it runs on, compiled and eager."""
+    return (f"dmi-lib/1-2-0{tp}", f"vllm-plain/0-27-1{tp}", f"vllm-plain/0-27-1/eager{tp}")
+
+
 # The rows the SOMNA figures plot (nnsight-paper docs/evaluation-plan.md, Figs. 6 to 8)
 _W1_STEER = "add toward ' Rome' at half depth, every step, scaled by each token's norm"
 _W2_HARVEST = "half depth residual stream, all valid tokens"
+_W2_GEN_CAPTURE = "half depth residual stream, every decode step"
 _W2_HARVEST_ALL = "every layer residual stream, all valid tokens"
 _W3_LENS = "every layer, last token"
 _W5_MONITOR = "probe at 0.35 depth, steer flagged requests at 0.65 depth, half flagged"
@@ -277,6 +285,7 @@ SUITES = {s.name: s for s in (
     # these suites in that order and checks both.
     # EQ1 offline batch sweep on the Llama-3.1 dense ladder (Fig. 6 rows 1 and 3): decode steering
     # (W1), harvesting (W2), the logit lens (W3) and the conditional monitor (W5), B from 1 to 256.
+    # DMI-Lib (harvesting only) and its vLLM 0.27.1 floor run at 8B and 70B; neither has a tp8 config.
     *(Suite(f"somna-eq1-offline-{size}",
             entries=(Entry(("gen_steering", "activation_harvest", "logit_lens",
                             "conditional_gen_monitor"), (model,), regimes=("offline",),
@@ -287,19 +296,22 @@ SUITES = {s.name: s for s in (
                       f"vllm-plain/0-30-0{tp}", f"vllm-plain/0-30-0/eager{tp}",
                       f"vllm-plain/0-28-0{tp}", f"vllm-plain/0-28-0/eager{tp}",
                       f"vllm-plain/0-33-0{tp}", f"vllm-plain/0-33-0/eager{tp}",
+                      *dmi,
                       f"nnsight-vllm/paper/opt/taps{tp}", f"nnsight-vllm/paper{tp}"),
             reference=f"nnsight-hf/0-8-1{hf}", timeout=14400)
-      for size, model, tp, hf in (("8b", "llama3.1-8b", "", ""),
-                                  ("70b", "llama3.1-70b", "/tp4", "/tp4"),
-                                  ("405b", "llama3.1-405b-fp8", "/tp8", "/tp8"))),
+      for size, model, tp, hf, dmi in (
+          ("8b", "llama3.1-8b", "", "", _dmi_with_floor("")),
+          ("70b", "llama3.1-70b", "/tp4", "/tp4", _dmi_with_floor("/tp4")),
+          ("405b", "llama3.1-405b-fp8", "/tp8", "/tp8", ()))),
     # EQ1 online open-loop Poisson serving on Llama-3.1-70B over four GPUs (Fig. 6 row 2), the
     # AsyncLLM configs, at the _GEN_RATES / _READ_RATES loads. Correctness is scored in
     # somna-eq1-offline-70b, so there is no reference. activation_harvest has no single-unit regime
-    # to derive the open pattern from, so it is left out.
+    # to derive the open pattern from, so harvesting runs online as gen_capture, the per-step read.
     Suite("somna-eq1-online-70b",
-          entries=(Entry(("gen_steering", "conditional_gen_monitor"), ("llama3.1-70b",),
-                         regimes=("open",), loads=(Open(256, _GEN_RATES, passes=2),),
-                         labels=(_W1_STEER, _W5_MONITOR)),
+          entries=(Entry(("gen_steering", "conditional_gen_monitor", "gen_capture"),
+                         ("llama3.1-70b",), regimes=("open",),
+                         loads=(Open(256, _GEN_RATES, passes=2),),
+                         labels=(_W1_STEER, _W5_MONITOR, _W2_GEN_CAPTURE)),
                    Entry(("logit_lens",), ("llama3.1-70b",), regimes=("open",),
                          loads=(Open(256, _READ_RATES, passes=2),), labels=(_W3_LENS,))),
           backends=("vllm-lens/1-3-0/opt/async/tp4", "interp-engine-vllm/1-14-3/static/sites/tp4",

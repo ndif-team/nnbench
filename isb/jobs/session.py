@@ -133,6 +133,23 @@ def spec_static_points(spec):
     return "auto" if len(layers) == n else [f"resid_post.{i}" for i in layers]
 
 
+def spec_harvest_layers(spec) -> list:
+    """The layers (0-based, after the block) an activation-harvest spec copies off the device:
+    each exporting row's `layers`, or its `layer`, wrapped to the model's depth; empty for any
+    other methodology. A system that declares its capture sites at load (DMI-Lib's layer range)
+    serves exactly these."""
+    if spec.methodology != "activation_harvest":
+        return []
+    read = set()
+    for task in spec.tasks:
+        params = task.params
+        if not params.get("export", True):
+            continue
+        listed = params.get("layers")
+        read.update(i % spec.n_layers for i in (listed if listed is not None else [params["layer"]]))
+    return sorted(read)
+
+
 def spec_position_interventions(spec) -> bool:
     """Whether `spec` needs TransformerLens vLLM per-position (`pos`) intervention buffers."""
     if spec.methodology != "activation_patching":
@@ -193,6 +210,9 @@ def engine_signature(chosen: Config, spec, *, share: bool = True) -> tuple:
             merged = merge_requirements(spec.vllm_kwargs,
                                         merge_requirements(spec.hf_kwargs, chosen.options))
             extra = {"custom_system": chosen.system}
+            if chosen.system == "dmi-lib":
+                # the engine captures the layers it was built for (backends/dmi-lib/worker.py)
+                extra["harvest_layers"] = spec_harvest_layers(spec)
     except ValueError:
         # Conflicting model/backend options: isolate so the worker records this job's own failure.
         return ("conflict", chosen.name, id(spec))

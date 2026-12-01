@@ -2,7 +2,7 @@
 
 A **system** is a top-level directory under `backends/`: one interpretability system on one engine
 (`nnsight-vllm`, `nnsight-hf`, `vllm-plain`, `vllm-lens`, `interp-engine-vllm`,
-`transformer-lens-vllm`, `vllm-hook`). A **config** is an entry of the system's `configs.yml`; the
+`transformer-lens-vllm`, `vllm-hook`, `dmi-lib`). A **config** is an entry of the system's `configs.yml`; the
 backend name is `<system>/<config>`, and a bare system name means `<system>/default`. There is no
 central backend registry, no config directories, and `scripts/bench.py` never selects an engine.
 

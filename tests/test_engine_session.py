@@ -98,10 +98,13 @@ def test_async_opt_taps_load_one_engine_per_tap_set(tmp_path):
     jobs = [(tmp_path / f"j{i}", contract.prepare(s, tmp_path / f"j{i}"), s)
             for i, s in enumerate(specs)]
     taps, trace = "nnsight-vllm/paper/async/opt/taps/tp4", "nnsight-vllm/paper/async/tp4"
-    assert len({tuple(session.spec_taps(s)) for s in specs}) == len(specs) == 3
+    assert sorted(s.methodology for s in specs) == ["conditional_gen_monitor", "gen_capture",
+                                                    "gen_steering", "logit_lens"]
+    # gen_capture and gen_steering both touch the half-depth block output: one engine serves both
+    assert len({tuple(session.spec_taps(s)) for s in specs}) == 3
     plans = session.plan_sessions(jobs, [taps, trace])
-    assert sorted(len(p.items) for p in plans if p.backend == taps) == [1, 1, 1]
-    assert [len(p.items) for p in plans if p.backend == trace] == [3]
+    assert sorted(len(p.items) for p in plans if p.backend == taps) == [1, 1, 2]
+    assert [len(p.items) for p in plans if p.backend == trace] == [4]
 
 
 def test_vllm_lens_isolates_attention_pattern_qk_hooks(tmp_path):

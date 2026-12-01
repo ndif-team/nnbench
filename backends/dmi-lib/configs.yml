@@ -1,0 +1,13 @@
+# DMI-Lib 1.2.0 (ProjectDMX/DMI 86e937b) with DMI-vLLM-Integration 0.27.1 (23717cb), on vLLM 0.27.1.
+# Its floor is vllm-plain/0-27-1: both run vLLM 0.27.1 with chunked prefill off and the V1 model
+# runner, which DMI's layer-range attach requires (backend.py). DMI's GPU ring (4096 MB a rank by
+# default) is allocated as the worker starts, before vLLM sizes its KV cache.
+images:
+  1-2-0: {DMI_REF: 86e937b549315f473be500683eb15a88818d4abc,
+          DMI_VLLM_REF: 23717cb0d27d9f696222ec2bc8e808e2f14709f0}
+configs:
+  1-2-0:
+    image: 1-2-0
+    options: &base {dtype: bfloat16, gpu_memory_utilization: 0.85, enable_prefix_caching: false,
+                    enforce_eager: false, enable_chunked_prefill: false}
+  1-2-0/tp4: {image: 1-2-0, options: {<<: *base, tensor_parallel_size: 4}, gpus: 4}
