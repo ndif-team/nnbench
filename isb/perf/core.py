@@ -165,13 +165,49 @@ def time_op(once, *, n_warmup: int, n_reps: int, mem0=None) -> dict:
     return res, out
 
 
+class Exported:
+    """A call's result left where the system wrote it during the call (an export file, a database):
+    `materialize()` reads it back as a tensor and `nbytes` is its tensor bytes, both computed on
+    first use, so neither runs inside a timed call. The harness reads it back only where it scores
+    the result, outside the timer, then lets the backend discard what was written."""
+
+    def __init__(self, read, size=None):
+        """`size()` gives the bytes without reading them back; None measures the read-back value."""
+        self._read, self._size = read, size
+        self._value = self._nbytes = None
+
+    def materialize(self):
+        if self._value is None:
+            self._value = self._read()
+        return self._value
+
+    @property
+    def nbytes(self) -> int:
+        if self._nbytes is None:
+            self._nbytes = int(self._size() if self._size is not None
+                               else returned_bytes(self.materialize()))
+        return self._nbytes
+
+
+def materialize(value):
+    """`value` with every `Exported` in it (at the top, or in a list or tuple) read back."""
+    if isinstance(value, Exported):
+        return value.materialize()
+    if isinstance(value, (list, tuple)):
+        return type(value)(materialize(item) for item in value)
+    return value
+
+
 def returned_bytes(obj) -> int:
     """Bytes of tensor data in a call's client-side result (nested lists, tuples, dicts, objects with
-    an `activations` mapping). Recorded per cell so reads are compared at equal volume moved."""
+    an `activations` mapping), or the bytes an `Exported` result wrote. Recorded per cell so reads
+    are compared at equal volume moved."""
     try:
         import torch
     except ImportError:  # pragma: no cover - the GPU cells always have torch
         torch = None
+    if isinstance(obj, Exported):
+        return obj.nbytes
     if torch is not None and isinstance(obj, torch.Tensor):
         return obj.numel() * obj.element_size()
     if isinstance(obj, dict):

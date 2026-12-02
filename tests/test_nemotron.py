@@ -71,6 +71,9 @@ class _NemoModel:
 
 
 class _FakeBE:
+    def discard_exports(self, model):
+        pass
+
     def between_calls(self, model):
         pass
 

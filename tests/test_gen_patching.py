@@ -110,6 +110,9 @@ class _PatchModel:
 
 
 class _PatchBackend:
+    def discard_exports(self, model):
+        pass
+
     def between_calls(self, model):
         pass
 
@@ -215,6 +218,9 @@ def _fake_get_cell(methodology, family, backend):
 
 
 class _FakeBackend:
+    def discard_exports(self, model):
+        pass
+
     def between_calls(self, model):
         pass
 

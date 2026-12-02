@@ -3,19 +3,22 @@
 A call's units go out as one `LLM.generate` with DMI capturing the sites its engine was built for
 (backend.py, `capture_plan`); the requests' rows are then read back from ClickHouse with the
 integration's reader (`CHClickhouseDriverReadOnly.custom_select`, two queries over this call's
-request ids, since a load pass's earlier calls stay in the table until the next pass is prepared):
+request ids, since earlier calls stay in the table until the harness discards them):
 a count of each request's captured tokens per site, polled until every request holds its prompt's
 tokens (persistence is asynchronous), then the rows themselves, keyed by `request_id`, `act_name`,
 `layer_no` and `start_token_idx` (DMI's table, storage/clickhouse.py), decoded with the reader's
 `torch_decode`, joined per request and site in token order and put in the outputs' order by request
-id. The timed call returns those rows: the activations are the user's result once they are on the
-host. Every other methodology has no cell.
+id. The timed call ends once every request's rows are in ClickHouse, where DMI leaves a user's
+activations; it returns them as an `Exported` result, which the harness reads back (the select and
+decode) outside the timer where it scores the rows, before the backend empties the table
+(`discard_exports`). Every other methodology has no cell.
 """
 import time
 
 import torch
 
 from isb.methodologies.registry import cell
+from isb.perf.core import Exported
 
 READBACK_S = 120.0          # longest wait for a call's rows to land
 POLL_S = 0.002
@@ -76,12 +79,9 @@ def _wait_landed(model, sites, tokens):
         time.sleep(POLL_S)
 
 
-def _read_back(model, outputs, layers):
-    """Each listed (0-based) layer's stream at every token of every request: per layer, the
-    requests' `[tokens, d]` rows in request order."""
-    sites = _sites(model, layers)
-    tokens = {out.request_id: len(out.prompt_token_ids) for out in outputs}
-    _wait_landed(model, set(sites), tokens)
+def _read_back(model, outputs, sites, tokens):
+    """Each site's stream at every token of every request, its rows already landed: per site,
+    the requests' `[tokens, d]` rows in request order."""
     chunks = {}
     for rid, act, layer, start, dtype, shape, payload in _select(
             model, "request_id, act_name, layer_no, start_token_idx, dtype, shape, bytes", tokens):
@@ -101,11 +101,17 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
         be.set_capture(model, False)
         outs = be.generate(model, units)
         return torch.tensor([[out.outputs[0].token_ids[0]] for out in outs])
-    read = [i % model.n_layers for i in (layers if layers is not None else [layer])]
+    sites = _sites(model, [i % model.n_layers for i in (layers if layers is not None else [layer])])
     be.set_capture(model, True)
     outputs = be.generate(model, units)
     model.dirty = True
-    rows = [torch.cat(per_request) for per_request in _read_back(model, outputs, read)]
-    if layers is not None:
-        return torch.stack(rows)
-    return rows[0].float() if check else rows[0]
+    tokens = {out.request_id: len(out.prompt_token_ids) for out in outputs}
+    _wait_landed(model, set(sites), tokens)
+
+    def read():
+        rows = [torch.cat(per_request) for per_request in _read_back(model, outputs, sites, tokens)]
+        if layers is not None:
+            return torch.stack(rows)
+        return rows[0].float() if check else rows[0]
+
+    return Exported(read)

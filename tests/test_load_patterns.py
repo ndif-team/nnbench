@@ -349,6 +349,9 @@ def _onehot(i, vocab=8):
 
 
 class _Backend:
+    def discard_exports(self, model):
+        pass
+
     def between_calls(self, model):
         pass
 

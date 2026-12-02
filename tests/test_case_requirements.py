@@ -70,6 +70,7 @@ class BackendSpy(Backend):
     checks (`many()`, `paired()`), so a cell that hands a primitive something other than the unit
     lists it takes fails here, with no GPU, as it would on an engine."""
     name = "hf"
+    export_dir = None               # a vLLM engine here has no export store: the reply path
 
     def __init__(self):
         self.calls, self.units = [], []

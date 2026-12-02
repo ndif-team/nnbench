@@ -55,6 +55,9 @@ def test_real_worker_execution_preserves_calls_through_artifact_and_manager(
             return template
 
     class Backend:
+        def discard_exports(self, model):
+            pass
+
         def between_calls(self, model):
             pass
 
@@ -208,6 +211,9 @@ def test_declared_unsupported_cell_is_recorded_with_its_reason(tmp_path, monkeyp
         return torch.ones(len(prompts), 3)
 
     class Backend:
+        def discard_exports(self, model):
+            pass
+
         def between_calls(self, model):
             pass
 
@@ -416,6 +422,9 @@ def test_declared_alternative_realizations_run_and_score_against_the_row(tmp_pat
 
     def backend(interface):
         class Backend:
+            def discard_exports(self, model):
+                pass
+
             def between_calls(self, model):
                 pass
 
@@ -479,6 +488,9 @@ def test_a_model_with_a_different_layer_count_fails_the_job(tmp_path, monkeypatc
         "engine": {"kind": run.engine.kind}, "client": {}, "host": {}, "deployment": {}})
 
     class Backend:
+        def discard_exports(self, model):
+            pass
+
         def between_calls(self, model):
             pass
 

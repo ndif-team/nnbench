@@ -28,6 +28,9 @@ def _onehot(i):
 
 
 class _FakeBackend:
+    def discard_exports(self, model):
+        pass
+
     def between_calls(self, model):
         pass
 

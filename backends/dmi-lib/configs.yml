@@ -10,4 +10,12 @@ configs:
     image: 1-2-0
     options: &base {dtype: bfloat16, gpu_memory_utilization: 0.85, enable_prefix_caching: false,
                     enforce_eager: false, enable_chunked_prefill: false}
-  1-2-0/tp4: {image: 1-2-0, options: {<<: *base, tensor_parallel_size: 4}, gpus: 4}
+  # vLLM's FlashInfer allreduce + RMSNorm fusion off: DMI enables an unsharded hook (resid_pre,
+  # resid_final) on TP rank 0 only (dmi.hooks.selection.hook_belongs_to_tp_rank), and the hooked
+  # decoder layer runs its hooked path only where a hook is on, so rank 0 compiles a different graph.
+  # In the compile range the fusion covers (up to 128 tokens at 70B, TP=4), rank 0's hooked layer
+  # keeps a plain all-reduce where the other ranks run the fused kernel, and CUDA graph capture
+  # deadlocks at size 128. The floor keeps the fusion: a DMI user on TP pays its loss.
+  1-2-0/tp4: {image: 1-2-0, options: {<<: *base, tensor_parallel_size: 4,
+                                      compilation_config: {pass_config: {fuse_allreduce_rms: false}}},
+              gpus: 4}

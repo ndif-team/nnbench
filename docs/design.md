@@ -1374,6 +1374,15 @@ a check run) makes the check calls only. A check call that raises `Unsupported` 
 timed (the system cannot produce what the check compares) leaves a RAN row with its timing and
 `check_unsupported`; any other check-call error is an execution failure on the checked units and
 records ERROR beside the timing.
+**Results left where the system wrote them (2026-12-02).** A call whose system writes its result
+out of band (nnsight's export store under the paper configs' `export_dir`, DMI's ClickHouse table)
+ends once the write is complete (`export_flush`, the rows landed) and returns `isb.perf.core.Exported`.
+The executor reads it back (`materialize`) outside the timer: a check call's at once, and the kept
+timed call's after the measurement, for its timed check. Its `returned_bytes` is the tensor bytes
+written, from the store's records or the read-back. After each read the executor calls the
+backend's `discard_exports`, which empties the store files or the table; `between_calls` never does,
+since under a concurrent or open-loop pattern it runs while other calls' results are still unread.
+The no-elision PP configs (`paper/opt/taps/pp*/no-elision`) keep the reply path (`.save()`).
 The job scorer compares check outputs through `isb/oracle/checks.py`: a methodology registers its own
 check with `check_of(methodology)` (`check(expected, actual, case)`, where `case` carries the regime,
 the label and both sides' outputs for checks that need other rows), and every other methodology uses
@@ -1569,8 +1578,13 @@ V1 worker, suppresses its self-attach and calls `attach_config` with the `LayerS
 the layers the case harvests (the stream after layer L is DMI's `resid_pre` at L + 1, after the last
 layer its `resid_final`), so `engine_signature` splits sessions by harvested layers. DMI persists
 only through ClickHouse, so each engine starts a local ClickHouse server with its data under
-`/dev/shm` and stops it at teardown; the timed call includes waiting for each request's rows to
-land and reading them back, and `between_calls` truncates the table outside the timer.
+`/dev/shm` and stops it at teardown. The timed call ends once every request's rows have landed in
+ClickHouse, where DMI leaves them for a user, and returns an `Exported` result; the select and
+decode run when the harness reads it back, and `discard_exports` truncates the table after that.
+Its TP config turns off vLLM's FlashInfer allreduce + RMSNorm fusion
+(`compilation_config.pass_config.fuse_allreduce_rms: false`): DMI enables an unsharded hook on TP
+rank 0 only, so with the fusion on, the ranks compile different collectives for the hooked layer and
+CUDA graph capture deadlocks (70B, TP=4: at capture size 128, the end of the fused compile range).
 
 Job directories mirror the name (`experiments/<id>/<system>/<config>/`). Saved runs were renamed to
 the new names by a one-time migration (`scripts/migrate_backend_names.py`, in the history up to

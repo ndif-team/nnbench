@@ -25,6 +25,9 @@ class _FakeBackend:
     def between_calls(self, model):
         pass
 
+    def discard_exports(self, model):
+        pass
+
     def load(self, repo):
         return object()
 
@@ -176,6 +179,58 @@ def test_a_check_run_makes_the_check_calls_only(tmp_path, monkeypatch):
     assert meta[("batched", "t")]["error"] is None
     assert "median_latency_ms" not in meta[("batched", "t")]
     assert torch.equal(out[("batched", "t")], torch.cat([_onehot(0), _onehot(1)]))
+
+
+def test_an_exported_result_is_read_back_outside_the_call_before_its_discard(tmp_path, monkeypatch):
+    """A cell whose result stays where the system wrote it returns `Exported`: the timed call's
+    bytes are the written tensor's, its read-back feeds the timed check, and each check call's is
+    scored; every read precedes the discard that follows it, and no read happens inside a call."""
+    from isb.oracle import checks
+    from isb.perf.core import Exported
+    from isb.runfile import load_run
+
+    events, met = [], []
+
+    def fake(methodology, family, backend):
+        def fn(impl, model, prompts, *, check=False):
+            events.append("call")
+            value = (torch.cat([_onehot(int(p[1])) for p in prompts]) if check
+                     else torch.full((len(prompts), 8), -1.0))
+
+            def read():
+                events.append("read")
+                return value
+            return Exported(read, lambda: value.numel() * value.element_size())
+        return fn
+
+    def meets(timed, checked):
+        met.append((timed, checked))
+        return True, {}
+
+    monkeypatch.setattr(_FakeBackend, "discard_exports", lambda self, model: events.append("discard"))
+    monkeypatch.setattr(checks, "TIMED", {"m": meets})
+    monkeypatch.setattr(execute_mod, "get_cell", fake)
+    monkeypatch.setattr(execute_mod, "make_backend", lambda run, spec: _FakeBackend())
+    monkeypatch.setattr(execute_mod, "resolve_provenance", lambda run: {
+        "client": {}, "deployment": {"kind": "local"},
+        "engine": {"kind": run.engine.kind, "mode": run.engine.mode, "params": {}},
+        "host": {"hostname": "testbox", "gpus": []}})
+    spec = CellConfig(name="xs", methodology="m", family="f", repo="r",
+                      protocol_absence_reason="Synthetic execution and scoring fixture",
+                      regimes=[ExecutionRegime("batched", ["p0", "p1"])],
+                      tasks=[({}, "t")], baseline=BaselineSpec(params={}), effect=None,
+                      warmup=1, n_trials=2)
+    execute_run(spec, RunConfig(engine=EngineConfig("transformers")), str(tmp_path), "run")
+    out = load_run(str(tmp_path), "run")[0]
+    onehots = torch.cat([_onehot(0), _onehot(1)])
+    assert torch.equal(out[("batched", "t")], onehots)
+    assert len(met) == 1 and torch.equal(met[0][0], torch.full((2, 8), -1.0))
+    assert out[("__meta__",)][("batched", "t")]["returned_bytes"] == 2 * 8 * 4
+    # the timed calls (baseline and case, one warm-up and two trials each) read nothing; the kept
+    # timed result and each check call's are read once, each right before a discard
+    text = " ".join(events)
+    assert text.startswith("call " * 6 + "read discard")
+    assert text.count("read") == text.count("read discard") == text.count("discard") == 4
 
 
 def _run_all():

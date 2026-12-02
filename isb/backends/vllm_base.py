@@ -21,7 +21,8 @@ class VLLMBackend(Backend):
 
     def __init__(self, dtype: str | None = None, trust_remote_code: bool = False,
                  max_model_len: int | None = None, tokenizer: str | None = None,
-                 enable_prefix_caching: bool | None = None, pipeline_parallel_size: int = 1):
+                 enable_prefix_caching: bool | None = None, pipeline_parallel_size: int = 1,
+                 export_dir: str | None = None, enable_expert_parallel: bool = False):
         # dtype: None runs vLLM's default (bf16 for GPT-2); "float32" matches HF's precision.
         self.dtype = dtype
         # trust_remote_code: lets vLLM read a repo whose config declares custom code (auto_map). The
@@ -42,6 +43,13 @@ class VLLMBackend(Backend):
         self.enable_prefix_caching = enable_prefix_caching
         # pipeline_parallel_size: vLLM's pipeline stages; forwarded only above 1.
         self.pipeline_parallel_size = pipeline_parallel_size
+        # export_dir: where nnsight's export store writes (`VLLM(export_dir=...)`, nnsight
+        # modeling/vllm/store.py); a harvest cell exports there instead of returning the tensor in
+        # the request's reply. None (the releases without the store) keeps the reply.
+        self.export_dir = export_dir
+        # enable_expert_parallel: vLLM's expert parallelism, the MoE experts split over the
+        # tensor-parallel group instead of each expert's weights; forwarded only when set.
+        self.enable_expert_parallel = enable_expert_parallel
 
     def _engine_kwargs(self) -> dict:
         """vLLM engine kwargs shared by the in-process backends — fed to nnsight's `VLLM(...)`."""
@@ -58,4 +66,25 @@ class VLLMBackend(Backend):
             kw["enable_prefix_caching"] = self.enable_prefix_caching
         if self.pipeline_parallel_size > 1:
             kw["pipeline_parallel_size"] = self.pipeline_parallel_size
+        if self.export_dir is not None:
+            kw["export_dir"] = self.export_dir
+        if self.enable_expert_parallel:
+            kw["enable_expert_parallel"] = True
         return kw
+
+    def discard_exports(self, model) -> None:
+        """Empty the export store's files: the workers keep them open and write at absolute
+        offsets, so a truncated file frees its blocks and later records stay readable."""
+        import os
+
+        if self.export_dir is None or not os.path.isdir(self.export_dir):
+            return
+        for name in os.listdir(self.export_dir):
+            if name.endswith((".bin", ".idx")):
+                os.truncate(os.path.join(self.export_dir, name), 0)
+
+    def _remove_exports(self) -> None:
+        import shutil
+
+        if self.export_dir is not None:
+            shutil.rmtree(self.export_dir, ignore_errors=True)

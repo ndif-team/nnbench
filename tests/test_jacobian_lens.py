@@ -56,6 +56,9 @@ class _GPT2ish:
 
 
 class _FakeBE:
+    def discard_exports(self, model):
+        pass
+
     def between_calls(self, model):
         pass
 

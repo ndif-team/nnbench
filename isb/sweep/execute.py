@@ -31,7 +31,7 @@ from dataclasses import dataclass, field, replace
 from ..methodologies.observations import capture_choices
 from ..methodologies.registry import Unsupported, get_cell, get_realizations
 from ..oracle.checks import stop_tokens, timed_check_for
-from ..perf.core import returned_bytes
+from ..perf.core import materialize, returned_bytes
 from ..perf.timing import time_cell
 from ..perf.worker_memory import WorkerMemory, allow_callable_rpc, requested as worker_memory_requested
 from ..jobs.schema import latency_ratio, measured
@@ -95,7 +95,11 @@ class BoundCell:
 
         def invoke():
             with capture_choices(self.params, self.record):
-                return self.fn(impl, model, list(units), *positional, **owned)
+                out = self.fn(impl, model, list(units), *positional, **owned)
+            if check:               # an untimed call: its result read back now, then discarded
+                out = materialize(out)
+                impl.discard_exports(model)
+            return out
 
         return invoke
 
@@ -379,9 +383,14 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
                 case.update(timing, overhead_vs_baseline=latency_ratio(timing, base),
                             overhead_vs_vanilla=latency_ratio(timing, plain),
                             returned_bytes=_call_bytes(regime, out))
+                if call.checks:             # kept for the timed check: read back before discarding
+                    out = materialize(out)
         except Exception as e:              # isolated: engine survives, later cells run
             _failure(case, e)
             continue
+        finally:
+            if timed:
+                be.discard_exports(model)
         # a separate timed result is kept for its timed check; the others need nothing kept
         timed_cases.append((key, case, call, alternative, out if call.checks else None))
         out = None

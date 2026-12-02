@@ -118,6 +118,46 @@ def test_paper_configs_build_their_backend_and_forward_parallel_sizes(monkeypatc
 
 
 
+@pytest.mark.parametrize("config,cls,export,engine", [
+    ("paper", "VLLMSyncBackend", True, {}),
+    ("paper/opt/taps/pp2-tp4/no-elision", "NnsightOptBackend", False,
+     {"pipeline_parallel_size": 2, "max_model_len": 8192}),
+    ("paper/opt/taps/pp4-tp2", "NnsightOptBackend", True,
+     {"pipeline_parallel_size": 4, "max_model_len": 8192}),
+    ("paper/tp8", "VLLMSyncBackend", True, {"max_model_len": 8192}),
+    ("paper/opt/taps/tp8", "NnsightOptBackend", True, {"max_model_len": 8192}),
+    ("paper/ep4", "VLLMSyncBackend", True, {"enable_expert_parallel": True}),
+    ("paper/opt/taps/ep8", "NnsightOptBackend", True, {"enable_expert_parallel": True}),
+    ("0-8-2", "VLLMSyncBackend", False, {}),
+])
+def test_paper_configs_forward_the_export_store_and_engine_options(monkeypatch, config, cls,
+                                                                   export, engine):
+    """The paper engines export to the job's output directory, except a no-elision config, which
+    keeps the reply path; EP and tp8 options reach vLLM's engine arguments."""
+    import importlib
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", json.dumps(layout.config(f"nnsight-vllm/{config}").options))
+    monkeypatch.setattr(importlib.import_module("backends.nnsight-vllm.backend_opt"),
+                        "spec_taps", lambda spec: ["decoder_blocks.3.output"])
+    be, _ = importlib.import_module("backends.nnsight-vllm.backend").create_backend(
+        SimpleNamespace(vllm_kwargs={}))
+    kwargs = be._engine_kwargs()
+    assert type(be).__name__ == cls
+    assert kwargs.get("export_dir") == ("/output/export" if export else None) == be.export_dir
+    assert {k: kwargs.get(k) for k in engine} == engine
+
+
+def test_plain_vllm_ep_and_tp8_configs():
+    for n in (2, 4, 8):
+        options = layout.config(f"vllm-plain/0-33-0/ep{n}").options
+        assert options["tensor_parallel_size"] == n and options["enable_expert_parallel"] is True
+        assert layout.config(f"vllm-plain/0-33-0/ep{n}").gpus == n
+    for name in ("0-33-0/tp8", "0-33-0/eager/tp8"):
+        assert layout.config(f"vllm-plain/{name}").options["max_model_len"] == 8192
+
+
 @pytest.mark.parametrize("config,coalesce", [
     ("paper", True), ("paper/no-coalesce", False), ("paper/opt/taps/no-coalesce", False)])
 def test_no_coalesce_configs_turn_off_the_engines_coalescer(monkeypatch, config, coalesce):

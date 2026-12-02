@@ -189,10 +189,10 @@ class DMILibBackend(Backend):
     def collective_rpc(self, model, method, args=()):
         return model.llm.collective_rpc(method, args=args)
 
-    def between_calls(self, model) -> None:
-        """Drop the rows earlier calls read back: a user keeps captured data, so the removal is
-        the benchmark's and stays out of the timed calls. Only after a call that captured."""
-        super().between_calls(model)
+    def discard_exports(self, model) -> None:
+        """Drop the captured rows once the harness has read back the ones it keeps: a user keeps
+        captured data, so the removal is the benchmark's and stays out of the timed calls. Only
+        after a call that captured."""
         if model.server is not None and model.dirty:
             model.server.client().execute(f"TRUNCATE TABLE IF EXISTS {DATABASE}.{TABLE}")
             model.dirty = False

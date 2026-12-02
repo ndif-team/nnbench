@@ -162,6 +162,10 @@ class Backend:
         if torch is not None and not torch.is_inference_mode_enabled() and not torch.is_grad_enabled():
             torch.set_grad_enabled(True)
 
+    def discard_exports(self, model) -> None:
+        """Untimed: remove what the calls since the last discard wrote out of band (`Exported`
+        results), once the harness has read back the outputs it keeps. Nothing by default."""
+
     def reset_experiment(self, model) -> None:
         """Untimed cleanup between experiments that share a loaded model in one worker session:
         runs `between_calls`, clears per-experiment GPU/task caches on wrapper models (`weights`,

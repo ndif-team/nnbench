@@ -4,12 +4,18 @@ selects each prompt's tokens, dropping the pad positions; vLLM serves each reque
 own `[tokens, d]` with no padding. `export=False` is the baseline: the same forward, returning each
 prompt's greedy next token. `layers`, when given, replaces `layer`: the result is `[len(layers),
 tokens, d]`, each layer's rows in the single-layer order, in the engine's activation dtype. A timed
-call returns every read in the engine's dtype; a check call returns a single layer's in fp32."""
+call returns every read in the engine's dtype; a check call returns a single layer's in fp32. On a
+vLLM engine with nnsight's export store (`export_dir`) a timed call exports each read with
+`Envoy.export` and flushes the store before it returns, the documented bulk path (nnsight
+modeling/vllm/store.py): one coalesced write per layer and step on one stage, and under pipeline
+parallelism a write on the stage that holds the layer, which no other stage waits for. The result
+is `Exported`, read back from the files after the timer."""
 from __future__ import annotations
 
 import torch
 
 from ..oracle.checks import check_of, tensor_check, tensors_match, timed_check_of
+from ..perf.core import Exported
 from ..profiles import _resid
 from .observations import record_resolved
 from .readout import next_token
@@ -27,6 +33,44 @@ def _layers(layer, layers, export):
     if layers is None and layer is None:
         raise ValueError("activation_harvest needs `layer` or `layers`")
     return None if layers is None else list(layers)
+
+
+def _record_bytes(record):
+    count = 1
+    for extent in record["shape"]:
+        count *= extent
+    return count * getattr(torch, record["dtype"].removeprefix("torch.")).itemsize
+
+
+def exported_rows(handles, directory, layered):
+    """The `Exported` result of a harvest whose units exported through nnsight's store: `handles`
+    holds each unit's handle (a record, or under pipeline parallelism a `{"key": ...}` naming one),
+    or with `layered` its list of one handle per layer, in prompt order. Reads back
+    `[tokens, d]`, or `[n_layers, tokens, d]`, as the reply path returns it."""
+    import json
+    import os
+
+    from nnsight.modeling.vllm import store
+
+    def records():
+        """Each handle's record, the store's index files read once."""
+        flat = [h for per in handles for h in per] if layered else list(handles)
+        index = {}
+        if any("file" not in h for h in flat):
+            for name in os.listdir(directory):
+                if name.endswith(".idx"):
+                    for record in store.records(os.path.join(directory, name[:-4])):
+                        index[json.dumps(record.get("key"))] = record
+        return [h if "file" in h else index[json.dumps(h["key"])] for h in flat]
+
+    def read():
+        rows = [store.read(r) for r in records()]
+        if not layered:
+            return torch.cat(rows, dim=0)
+        n = len(handles[0])
+        return torch.cat([torch.stack(rows[i:i + n]) for i in range(0, len(rows), n)], dim=1)
+
+    return Exported(read, lambda: sum(_record_bytes(r) for r in records()))
 
 
 @cell("activation_harvest", family="*", backend="hf")
@@ -64,6 +108,19 @@ def activation_harvest_vllm(be, model, m, units, *, layer=None, export=True, res
     residual = residual if residual is not None else m.default_residual(be.name)
     record_resolved(residual=residual)
     read = _layers(layer, layers, export)
+
+    if export and be.export_dir is not None and not check:
+        def exporting(rows):
+            blocks = m.blocks(model)
+            if read is None:
+                return blocks[layer].export(lambda out: _resid(out, residual))
+            handles = []
+            for i in read:
+                handles.append(blocks[i].export(lambda out: _resid(out, residual)))
+            return handles
+
+        return exported_rows(be.run_export(model, units, exporting), be.export_dir,
+                             layered=read is not None)
 
     def build(rows):
         if not export:

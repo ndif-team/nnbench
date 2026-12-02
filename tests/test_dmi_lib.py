@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from isb.jobs import contract, layout, session
+from isb.perf.core import Exported, materialize
 from isb.sweep.spec import BaselineSpec, CellConfig, ExecutionRegime, TaskSpec
 
 backend = importlib.import_module("backends.dmi-lib.backend")
@@ -136,21 +137,25 @@ def _model(plan, rows, lag=2):
     ({"layer": -1}, [N - 1]),
     ({"layers": (N - 1, 0, 3)}, [N - 1, 0, 3]),
 ])
-def test_harvest_reads_the_call_back_in_two_queries_once_complete(cells, params, read):
+def test_harvest_waits_for_the_rows_in_the_call_and_reads_them_back_on_materialize(cells, params,
+                                                                                    read):
     lengths = {"a": 4, "bb": 7, "c": 1}
     plan = backend.capture_plan(read, N)
     model = _model(plan, _table(list(lengths.values()), plan))
     be = _Be(lengths)
     out = cells.activation_harvest(be, model, list(lengths), **params)
-    expected = torch.stack([torch.cat([_stream(r, i, t) for r, t in enumerate(lengths.values())])
-                            for i in read])
-    assert torch.equal(out, expected if "layers" in params else expected[0])
+    kinds = lambda: [q.split(",")[3].strip()[:3] for q in model.reader.queries]   # noqa: E731
+    # the call polls counts until every request holds its tokens (lag 2) and reads no row
+    assert isinstance(out, Exported) and kinds() == ["sum"] * 3
     assert be.capture == [True] and model.dirty
-    # polled counts until every request held its tokens (lag 2), then one row query; every query
-    # names this call's requests, so an earlier call's rows are never read
-    assert [q.split(",")[3].strip()[:3] for q in model.reader.queries] == ["sum"] * 3 + ["sta"]
-    check = cells.activation_harvest(be, model, list(lengths), layer=read[0], check=True)
-    assert check.dtype == torch.float32 and torch.equal(check, expected[0].float())
+    full = torch.stack([torch.cat([_stream(r, i, t) for r, t in enumerate(lengths.values())])
+                        for i in read])
+    expected = full if "layers" in params else full[0]
+    # one row query, naming this call's requests, so an earlier call's rows are never read
+    assert out.nbytes == expected.numel() * expected.element_size() and kinds() == ["sum"] * 3 + ["sta"]
+    assert torch.equal(materialize(out), expected) and kinds() == ["sum"] * 3 + ["sta"]
+    check = materialize(cells.activation_harvest(be, model, list(lengths), layer=read[0], check=True))
+    assert check.dtype == torch.float32 and torch.equal(check, full[0].float())
 
 
 def test_harvest_refuses_a_layer_the_engine_does_not_capture(cells):
@@ -175,16 +180,18 @@ def test_harvest_refuses_tokens_captured_twice(cells):
         cells.activation_harvest(_Be({"a": 3}), _model(plan, rows, lag=0), ["a"], layer=2)
 
 
-def test_backend_truncates_only_after_a_capture_and_times_no_plain_request_in_null_mode():
+def test_backend_truncates_only_on_discard_after_a_capture_and_times_no_plain_request_in_null_mode():
     executed = []
     server = SimpleNamespace(client=lambda: SimpleNamespace(execute=executed.append))
     model = SimpleNamespace(plan=backend.capture_plan([2], N), server=server, dirty=False)
     be = backend.DMILibBackend(plan=model.plan)
-    be.between_calls(model)
+    be.discard_exports(model)
     assert executed == []
     model.dirty = True
-    be.between_calls(model)
-    be.between_calls(model)
+    be.between_calls(model)             # a call is prepared while another's rows are unread
+    assert executed == []
+    be.discard_exports(model)
+    be.discard_exports(model)
     assert executed == ["TRUNCATE TABLE IF EXISTS default.offload"] and not model.dirty
     with pytest.raises(NotImplementedError, match="null mode"):
         backend.DMILibBackend(plan=None).plain(SimpleNamespace(plan=None), ["a"])
@@ -238,7 +245,12 @@ def test_worker_suppresses_self_attach_then_attaches_the_layer_range(monkeypatch
 def test_configs_match_their_vllm_floor():
     for tp in ("", "/tp4"):
         dmi, plain = layout.config(f"dmi-lib/1-2-0{tp}"), layout.config(f"vllm-plain/0-27-1{tp}")
-        assert dmi.options == plain.options and dmi.gpus == plain.gpus
+        options = dict(dmi.options)
+        compilation = options.pop("compilation_config", None)
+        assert options == plain.options and dmi.gpus == plain.gpus
+        # under TP, rank 0 alone runs DMI's unsharded hooks, so the all-reduce fusion would pair
+        # different collectives across ranks; one GPU has no all-reduce to fuse
+        assert compilation == (None if not tp else {"pass_config": {"fuse_allreduce_rms": False}})
     assert layout.config("dmi-lib/1-2-0").build_args["DMI_REF"].startswith("86e937b")
 
 

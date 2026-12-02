@@ -102,7 +102,13 @@ def residual_readout(be, model, units, *, layers):
 
 @cell("activation_harvest", family="llama", backend="nnsight_opt")
 def activation_harvest(be, model, units, *, layer=None, export=True, residual=None, layers=None):
-    from isb.methodologies.activation_harvest import _layers
+    """The fused stream after each read layer at every prompt token, `[tokens, d]` or
+    `[n_layers, tokens, d]` in the engine's dtype. With the export store (`export_dir`) the edit
+    exports each read (`Envoy.export`) and the call flushes the store before it returns: an
+    `Exported` result, read back after the timer. Without it the rows return in the reply."""
+    import nnsight
+
+    from isb.methodologies.activation_harvest import _layers, exported_rows
     from isb.methodologies.observations import record_resolved
 
     record_resolved(residual="fused")
@@ -114,6 +120,20 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
     n = len(blocks)
     idx = None if read is None else tuple(i % n for i in read)
     key = ("activation_harvest", layer, idx)
+    if be.export_dir is not None:
+        if not _ensure(be, key):
+            with model.edit(name=EDIT) as (tracer, edit):
+                if idx is None:
+                    acts = nnsight.save(blocks[layer % n].export(lambda out: out[0] + out[1]))
+                else:
+                    handles = []
+                    for i in idx:
+                        handles.append(blocks[i].export(lambda out: out[0] + out[1]))
+                    acts = nnsight.save(handles)
+            be.remember_edit(key, edit)
+        saves = be.run_edit(model, units)
+        be.export_flush(model)
+        return exported_rows([s["acts"] for s in saves], be.export_dir, layered=idx is not None)
     if not _ensure(be, key):
         with model.edit(name=EDIT) as (tracer, edit):
             if idx is None:

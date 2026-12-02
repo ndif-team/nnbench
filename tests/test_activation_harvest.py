@@ -1,6 +1,7 @@
 """Activation harvesting cells (isb/methodologies/activation_harvest.py): what each engine's export
 contains. No GPU; fake backends serve the block output each engine serves, on a family whose module
 names differ from every bundled one."""
+import pytest
 import torch
 
 import isb.methodologies  # noqa: F401  (registers the cells)
@@ -61,6 +62,7 @@ class _HF:
 class _VLLM:
     """One request: `[tokens, d]` with no batch axis, a fused-residual layer's (hidden, residual)."""
     name = "vllm_async"
+    export_dir = None                   # an engine without nnsight's export store
 
     def run(self, model, prompts, build, *, keep_dtype=False):
         (prompt,) = prompts
@@ -106,3 +108,80 @@ def test_vllm_baseline_returns_the_token_the_engine_sampled():
     model.samples = torch.tensor([[5]], dtype=torch.int32)    # the sampler's output for the step
     out = VLLM(_VLLM(), model, PROFILE, ["the cat sat"], export=False)
     assert out.dtype == torch.int32 and out.tolist() == [[5]]
+
+
+
+def _fake_store(monkeypatch, directory):
+    """nnsight's export store as the harvest reads it back: `records(path)` lists a file's index,
+    `read(record)` loads the tensor a record points at. `write` appends to `w.bin`/`w.idx`."""
+    import json
+    import sys
+    from types import ModuleType
+
+    store = ModuleType("nnsight.modeling.vllm.store")
+    files = {}
+
+    def write(tensor, key):
+        record = {"file": str(directory / "w.bin"), "offset": len(files), "key": key,
+                  "dtype": str(tensor.dtype), "shape": list(tensor.shape)}
+        files[record["offset"]] = tensor.clone()
+        with open(directory / "w.idx", "a") as index:
+            index.write(json.dumps(record) + "\n")
+        return record
+
+    store.write = write
+    store.records = lambda path: [json.loads(line) for line in open(path + ".idx")]
+    store.read = lambda record: files[record["offset"]]
+    package = ModuleType("nnsight.modeling.vllm")
+    package.store = store
+    for name, module in (("nnsight", ModuleType("nnsight")),
+                         ("nnsight.modeling", ModuleType("nnsight.modeling")),
+                         ("nnsight.modeling.vllm", package),
+                         ("nnsight.modeling.vllm.store", store)):
+        monkeypatch.setitem(sys.modules, name, module)
+    return store
+
+
+class _ExportingVLLM(_VLLM):
+    """An engine with nnsight's export store: each unit's request runs `build`, whose
+    `Envoy.export` writes the selected value and returns its record (one stage) or, under
+    pipeline parallelism, a `{"key": ...}` handle naming it; `run_export` flushes before returning."""
+    name = "vllm_sync"
+
+    def __init__(self, directory, store, staged):
+        self.export_dir, self.store, self.staged, self.flushed = str(directory), store, staged, False
+
+    def run_export(self, model, prompts, build):
+        handles = []
+        for n, prompt in enumerate(prompts):
+            hidden = _acts(prompt)
+            for i, block in enumerate(model.trunk.decoder_blocks):
+                block.output = (hidden + 1000 * (1 - i), 10 * hidden + 3)   # layer 1 as `_VLLM` serves it
+
+                def export(select, block=block, i=i):
+                    record = self.store.write(select(block.output), key=[n, i, len(prompts)])
+                    return {"key": record["key"]} if self.staged else record
+                block.export = export
+            handles.append(build([n]))
+        self.flushed = True
+        return handles
+
+
+@pytest.mark.parametrize("staged", [False, True])          # one stage / pipeline-parallel handles
+def test_vllm_export_store_harvest_reads_back_the_reply_paths_rows(tmp_path, monkeypatch, staged):
+    from isb.perf.core import Exported, materialize, returned_bytes
+
+    store = _fake_store(monkeypatch, tmp_path)
+    prompts = ["the cat sat", "dogs", "a quick brown fox"]
+    one = torch.cat([VLLM(_VLLM(), _Model(), PROFILE, [p], layer=1) for p in prompts])
+    for params, expected in (({"layer": 1}, one),
+                             ({"layers": [1, 0]}, torch.stack([one, one + 1000]))):
+        be = _ExportingVLLM(tmp_path, store, staged)
+        out = VLLM(be, _Model(), PROFILE, prompts, **params)
+        assert isinstance(out, Exported) and be.flushed
+        assert returned_bytes(out) == expected.numel() * expected.element_size()
+        assert torch.equal(materialize(out), expected)
+    # a check call takes the reply path whatever the engine
+    check = VLLM(_ExportingVLLM(tmp_path, store, staged), _Model(), PROFILE, prompts[:1],
+                 layer=1, check=True)
+    assert torch.equal(check, one[:3])

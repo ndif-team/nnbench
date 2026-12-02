@@ -148,6 +148,18 @@ def test_wikitext_source_and_jacobian_valid_slice():
         pass
 
 
+def test_long_wikitext_units_wrap_the_snapshot_to_their_length():
+    paragraphs, _ = load_data(DataRef("wikitext"))
+    for name, tokens in (("wikitext/16k", 16_000), ("wikitext/32k", 32_000)):
+        units, _ = load_data(DataRef(name, 3))
+        size = int(tokens * 4.35)
+        assert len(set(units)) == 3 and all(size - 300 < len(u) <= size for u in units)
+        assert all(u.startswith(paragraphs[i]) for i, u in enumerate(units))
+    # past the snapshot's end a unit starts over at its first paragraph
+    last, _ = load_data(DataRef("wikitext/32k", 256))
+    assert ("\n\n" + paragraphs[0] + "\n\n") in last[-1]
+
+
 def test_jacobian_cotangent_probes_one_output_dimension_per_copy():
     import torch
     from isb.methodologies.jacobian_collect import _one_hot_cotangent

@@ -51,27 +51,44 @@ configs:
   0-8-2/opt/taps: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto}}
   0-8-2/opt/taps/tp2: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 2}, gpus: 2}
   0-8-2/opt/taps/tp4: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
-  paper: {image: paper, options: {<<: *base}}
-  paper/async: {image: paper, options: {<<: *base, mode: async}}
+  # `export_dir`: the paper branch's export store (nnsight modeling/vllm/store.py) under the job's
+  # output directory, which the launcher bind-mounts from the run directory: on /scratch, the
+  # NVMe RAID-0, so the store's direct I/O reaches the disks. The harvest cells export there
+  # (isb/methodologies/activation_harvest.py, cells_opt.py); the other releases have no store.
+  paper: {image: paper, options: &paper {<<: *base, export_dir: /output/export}}
+  paper/async: {image: paper, options: {<<: *paper, mode: async}}
   # the exact fp32 reference for the kernel slices
-  paper/fp32: {image: paper, options: {<<: *base, dtype: float32}}
-  paper/opt: {image: paper, options: {<<: *base, mode: opt}}
-  paper/opt/taps: {image: paper, options: {<<: *base, mode: opt, taps: auto}}
-  paper/async/opt/taps: {image: paper, options: {<<: *base, mode: async-opt, taps: auto}}
+  paper/fp32: {image: paper, options: {<<: *paper, dtype: float32}}
+  paper/opt: {image: paper, options: {<<: *paper, mode: opt}}
+  paper/opt/taps: {image: paper, options: {<<: *paper, mode: opt, taps: auto}}
+  paper/async/opt/taps: {image: paper, options: {<<: *paper, mode: async-opt, taps: auto}}
   # the paper engines with site-level coalescing off (`coalesce: false`, backend.py)
-  paper/no-coalesce: {image: paper, options: {<<: *base, coalesce: false}}
-  paper/opt/taps/no-coalesce: {image: paper, options: {<<: *base, mode: opt, taps: auto, coalesce: false}}
-  paper/tp2: {image: paper, options: {<<: *base, tensor_parallel_size: 2}, gpus: 2}
-  paper/tp4: {image: paper, options: {<<: *base, tensor_parallel_size: 4}, gpus: 4}
-  paper/fp32/tp4: {image: paper, options: {<<: *base, dtype: float32, tensor_parallel_size: 4}, gpus: 4}
-  paper/tp8: {image: paper, options: {<<: *base, tensor_parallel_size: 8}, gpus: 8}
-  paper/pp2-tp4: {image: paper, options: {<<: *base, max_model_len: 8192, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
-  paper/pp4-tp2: {image: paper, options: {<<: *base, max_model_len: 8192, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
-  paper/async/tp4: {image: paper, options: {<<: *base, mode: async, tensor_parallel_size: 4}, gpus: 4}
-  paper/opt/tp4: {image: paper, options: {<<: *base, mode: opt, tensor_parallel_size: 4}, gpus: 4}
-  paper/opt/tp8: {image: paper, options: {<<: *base, mode: opt, tensor_parallel_size: 8}, gpus: 8}
-  paper/opt/taps/tp4: {image: paper, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
-  paper/opt/taps/tp8: {image: paper, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 8}, gpus: 8}
-  paper/opt/taps/pp2-tp4: {image: paper, options: {<<: *base, max_model_len: 8192, mode: opt, taps: auto, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
-  paper/opt/taps/pp4-tp2: {image: paper, options: {<<: *base, max_model_len: 8192, mode: opt, taps: auto, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
-  paper/async/opt/taps/tp4: {image: paper, options: {<<: *base, mode: async-opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
+  paper/no-coalesce: {image: paper, options: {<<: *paper, coalesce: false}}
+  paper/opt/taps/no-coalesce: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: false}}
+  paper/tp2: {image: paper, options: {<<: *paper, tensor_parallel_size: 2}, gpus: 2}
+  paper/tp4: {image: paper, options: {<<: *paper, tensor_parallel_size: 4}, gpus: 4}
+  paper/fp32/tp4: {image: paper, options: {<<: *paper, dtype: float32, tensor_parallel_size: 4}, gpus: 4}
+  paper/tp8: {image: paper, options: {<<: *paper, max_model_len: 8192, tensor_parallel_size: 8}, gpus: 8}
+  paper/pp2-tp4: {image: paper, options: {<<: *paper, max_model_len: 8192, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  paper/pp4-tp2: {image: paper, options: {<<: *paper, max_model_len: 8192, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  paper/async/tp4: {image: paper, options: {<<: *paper, mode: async, tensor_parallel_size: 4}, gpus: 4}
+  paper/opt/tp4: {image: paper, options: {<<: *paper, mode: opt, tensor_parallel_size: 4}, gpus: 4}
+  paper/opt/tp8: {image: paper, options: {<<: *paper, max_model_len: 8192, mode: opt, tensor_parallel_size: 8}, gpus: 8}
+  paper/opt/taps/tp4: {image: paper, options: {<<: *paper, mode: opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
+  paper/opt/taps/tp8: {image: paper, options: {<<: *paper, max_model_len: 8192, mode: opt, taps: auto, tensor_parallel_size: 8}, gpus: 8}
+  paper/opt/taps/pp2-tp4: {image: paper, options: {<<: *paper, max_model_len: 8192, mode: opt, taps: auto, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  paper/opt/taps/pp4-tp2: {image: paper, options: {<<: *paper, max_model_len: 8192, mode: opt, taps: auto, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  paper/async/opt/taps/tp4: {image: paper, options: {<<: *paper, mode: async-opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
+  # Fig. 8's SOMNA (No Elision): the harvest returns its rows in the reply (`.save()`), so a value
+  # read on one stage travels through the others, in place of the export store's write on the stage
+  # that holds the layer
+  paper/opt/taps/pp2-tp4/no-elision: {image: paper, options: {<<: *base, max_model_len: 8192, mode: opt, taps: auto, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  paper/opt/taps/pp4-tp2/no-elision: {image: paper, options: {<<: *base, max_model_len: 8192, mode: opt, taps: auto, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  # expert parallelism on the MoE layers (vLLM's enable_expert_parallel: the experts split over the
+  # tensor-parallel group), for EQ3's inline EP check; Qwen3.5-35B-A3B's model row caps max_model_len
+  paper/ep2: {image: paper, options: {<<: *paper, tensor_parallel_size: 2, enable_expert_parallel: true}, gpus: 2}
+  paper/opt/taps/ep2: {image: paper, options: {<<: *paper, mode: opt, taps: auto, tensor_parallel_size: 2, enable_expert_parallel: true}, gpus: 2}
+  paper/ep4: {image: paper, options: {<<: *paper, tensor_parallel_size: 4, enable_expert_parallel: true}, gpus: 4}
+  paper/opt/taps/ep4: {image: paper, options: {<<: *paper, mode: opt, taps: auto, tensor_parallel_size: 4, enable_expert_parallel: true}, gpus: 4}
+  paper/ep8: {image: paper, options: {<<: *paper, tensor_parallel_size: 8, enable_expert_parallel: true}, gpus: 8}
+  paper/opt/taps/ep8: {image: paper, options: {<<: *paper, mode: opt, taps: auto, tensor_parallel_size: 8, enable_expert_parallel: true}, gpus: 8}

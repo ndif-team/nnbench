@@ -126,6 +126,9 @@ def test_container_worker_preserves_case_requirements_and_backend_identity(tmp_p
     seen = []
 
     class Backend:
+        def discard_exports(self, model):
+            pass
+
         def between_calls(self, model):
             pass
 

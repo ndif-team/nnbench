@@ -22,11 +22,13 @@ class VLLMSyncBackend(VLLMBackend):
                  max_model_len: int | None = None, tokenizer: str | None = None,
                  enable_prefix_caching: bool | None = None,
                  gpu_memory_utilization: float = 0.2, tensor_parallel_size: int = 1,
-                 pipeline_parallel_size: int = 1):
+                 pipeline_parallel_size: int = 1, export_dir: str | None = None,
+                 enable_expert_parallel: bool = False):
         super().__init__(dtype=dtype, trust_remote_code=trust_remote_code,
                          max_model_len=max_model_len, tokenizer=tokenizer,
                          enable_prefix_caching=enable_prefix_caching,
-                         pipeline_parallel_size=pipeline_parallel_size)
+                         pipeline_parallel_size=pipeline_parallel_size, export_dir=export_dir,
+                         enable_expert_parallel=enable_expert_parallel)
         self.gpu_memory_utilization = gpu_memory_utilization
         self.tensor_parallel_size = tensor_parallel_size
 
@@ -57,6 +59,23 @@ class VLLMSyncBackend(VLLMBackend):
                 with tracer.invoke(p):
                     rows[i] = build([i])
         return self._collect(rows, len(prompts), "run", keep_dtype)
+
+    def run_export(self, model, prompts, build):
+        """`run` for a `build` that exports (nnsight's export store) and returns the export
+        handles: one trace, one invoke per unit, then `export_flush`, so the call returns once
+        every exported byte is in its file. The units' handles, in prompt order."""
+        prompts = self.many(prompts, "run_export")
+        with model.trace(**SAMPLING) as tracer:
+            rows = [None] * len(prompts)
+            rows = rows.save()
+            for i, p in enumerate(prompts):
+                with tracer.invoke(p):
+                    rows[i] = build([i])
+        self.export_flush(model)
+        return list(rows)
+
+    def export_flush(self, model) -> None:
+        model.export_flush()
 
     def patch(self, model, clean_prompts, corrupted_prompts, capture, patch, *, keep_dtype=False):
         clean_prompts, corrupted_prompts = self.paired(clean_prompts, corrupted_prompts, "patch")
@@ -237,6 +256,7 @@ class VLLMSyncBackend(VLLMBackend):
 
         import torch
 
+        self._remove_exports()
         with contextlib.suppress(Exception):
             model.vllm_entrypoint.shutdown()
         with contextlib.suppress(Exception):

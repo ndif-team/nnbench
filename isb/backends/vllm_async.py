@@ -25,11 +25,13 @@ class VLLMAsyncBackend(VLLMBackend):
                  max_model_len: int | None = None,
                  tokenizer: str | None = None,
                  enable_prefix_caching: bool | None = None,
-                 pipeline_parallel_size: int = 1):
+                 pipeline_parallel_size: int = 1, export_dir: str | None = None,
+                 enable_expert_parallel: bool = False):
         super().__init__(dtype=dtype, trust_remote_code=trust_remote_code,
                          max_model_len=max_model_len, tokenizer=tokenizer,
                          enable_prefix_caching=enable_prefix_caching,
-                         pipeline_parallel_size=pipeline_parallel_size)
+                         pipeline_parallel_size=pipeline_parallel_size, export_dir=export_dir,
+                         enable_expert_parallel=enable_expert_parallel)
         self.tensor_parallel_size = tensor_parallel_size
         self.gpu_memory_utilization = gpu_memory_utilization
         self._loop = None
@@ -119,6 +121,26 @@ class VLLMAsyncBackend(VLLMBackend):
             return self._extract(await self._finished(tracer), keep_dtype)
 
         return self._cat(self._gather([one(i, p) for i, p in enumerate(prompts)]))
+
+    def run_export(self, model, prompts, build):
+        """`run` for a `build` that exports (nnsight's export store) and returns the export
+        handles: one request per unit, then `aexport_flush`, so the call returns once every
+        exported byte is in its file. The units' handles, in prompt order."""
+        import nnsight
+
+        prompts = self.many(prompts, "run_export")
+
+        async def one(i, prompt):
+            with model.trace(prompt, **_SAMPLING) as tracer:
+                saved = nnsight.save(build([i]))  # noqa: F841  (the variable name is the saves key)
+            return self._saves(await self._finished(tracer), "run_export")["saved"]
+
+        handles = self._gather([one(i, p) for i, p in enumerate(prompts)])
+        self.export_flush(model)
+        return handles
+
+    def export_flush(self, model) -> None:
+        self._run_coro(model.aexport_flush())
 
     def patch(self, model, clean_prompts, corrupted_prompts, capture, patch, *, keep_dtype=False):
         pairs = list(zip(*self.paired(clean_prompts, corrupted_prompts, "patch")))
@@ -322,6 +344,7 @@ class VLLMAsyncBackend(VLLMBackend):
 
         import torch
 
+        self._remove_exports()
         with contextlib.suppress(Exception):
             model.vllm_entrypoint.shutdown()
         if self._loop is not None and not self._loop.is_closed():
