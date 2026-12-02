@@ -48,6 +48,7 @@ def exported_rows(handles, directory, layered):
     or with `layered` its list of one handle per layer, in prompt order. Reads back
     `[tokens, d]`, or `[n_layers, tokens, d]`, as the reply path returns it."""
     import json
+    import math
     import os
 
     from nnsight.modeling.vllm import store
@@ -61,7 +62,16 @@ def exported_rows(handles, directory, layered):
                 if name.endswith(".idx"):
                     for record in store.records(os.path.join(directory, name[:-4])):
                         index[json.dumps(record.get("key"))] = record
-        return [h if "file" in h else index[json.dumps(h["key"])] for h in flat]
+        return [h if "file" in h else rows_of(index[json.dumps(h["key"])], h.get("rows")) for h in flat]
+
+    def rows_of(record, rows):
+        """A batched edit's handle under pipeline parallelism names its request's rows of one write."""
+        if rows is None:
+            return record
+        start, length = rows
+        shape = record["shape"]
+        row = math.prod(shape[1:]) * torch.empty(0, dtype=getattr(torch, record["dtype"].removeprefix("torch."))).element_size()
+        return {**record, "offset": record["offset"] + start * row, "shape": [length, *shape[1:]]}
 
     def read():
         rows = [store.read(r) for r in records()]

@@ -18,6 +18,7 @@ request per prompt, so concurrent and open-loop clients submit together. The cel
 cells_opt.py, registered for the `nnsight_opt` interface; backend.py hands both modes here.
 """
 import contextlib
+import inspect
 
 from isb.backends.base import prompts_of
 from isb.backends.vllm_async import VLLMAsyncBackend
@@ -33,6 +34,7 @@ class _InstalledEdits:
     the engine call returns (the sync engine's value itself, the async engine's awaitable) and
     `_clear` takes one edit off the engine."""
     name = "nnsight_opt"
+    batched = False                     # the cells install with model.edit(batched=True) (backend.py)
 
     def _setup(self, taps):
         self.taps = tuple(taps)
@@ -45,6 +47,13 @@ class _InstalledEdits:
         if self.taps:
             kw["taps"] = list(self.taps)
         return kw
+
+    def _check_batched(self, model) -> None:
+        """Refuse `batched: true` on an nnsight whose `model.edit` takes no `batched`, before
+        `_install_on_loop` wraps it."""
+        if self.batched and "batched" not in inspect.signature(model.edit).parameters:
+            raise RuntimeError("batched: true needs model.edit(batched=...), which this nnsight "
+                               "does not have")
 
     # -- installed edits: one at a time, keyed by the task's parameters -------------------------
     def edit_installed(self, key) -> bool:
@@ -105,8 +114,10 @@ class NnsightOptBackend(_InstalledEdits, VLLMSyncBackend):
     def load(self, repo: str):
         from nnsight.modeling.vllm import VLLM
 
-        return VLLM(repo, mode="sync", dispatch=True,
-                    gpu_memory_utilization=self.gpu_memory_utilization, **self._model_kwargs())
+        model = VLLM(repo, mode="sync", dispatch=True,
+                     gpu_memory_utilization=self.gpu_memory_utilization, **self._model_kwargs())
+        self._check_batched(model)
+        return model
 
     def _finish(self, result):
         return result
@@ -133,6 +144,7 @@ class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
 
         model = VLLM(repo, mode="async", dispatch=True, disable_log_stats=True,
                      gpu_memory_utilization=self.gpu_memory_utilization, **self._model_kwargs())
+        self._check_batched(model)
         self._install_on_loop(model)
         return model
 

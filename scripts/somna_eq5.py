@@ -192,16 +192,17 @@ def _direction(spec, tokenizer):
 
 def _install_steer(model, layers, vector):
     """The W1 template: `vector` added in place to the fused stream after each of `layers`, at
-    the prefill and every decode step, installed on the engine under EDIT."""
+    the prefill and every decode step, installed on the engine under EDIT (batched template)."""
+    import types
+
     targets = [model.model.layers[i] for i in layers]
-    with model.edit(name=EDIT) as (tracer, edit):
-        moved = None
-        for _ in tracer.all():
-            for block in targets:
-                out = block.output
-                if moved is None:
-                    moved = vector.to(device=out[0].device, dtype=out[0].dtype)
-                out[0][:] += moved
+    held = types.SimpleNamespace(v=vector, moved=None)
+    with model.edit(name=EDIT, batched=True) as (tracer, edit):
+        for block in targets:
+            out = block.output
+            if held.moved is None or held.moved.device != out[0].device or held.moved.dtype != out[0].dtype:
+                held.moved = held.v.to(device=out[0].device, dtype=out[0].dtype)
+            out[0][:] += held.moved
     return edit
 
 
@@ -316,7 +317,7 @@ def run_prefix(spec):
         reference, observed, steered = [], [], 0
         for j in range(spec["probes"]):
             # a fresh system prompt per probe: a header no other probe shares, then the shared text
-            fresh = _ids(tok, _OTHER, 16, offset=31 * j + 1) + system[16:]
+            fresh = _ids(tok, _OTHER, 16, offset=3 * j + 1) + system[16:]
             a, b = _prompt(tok, fresh, 1), _prompt(tok, fresh, 2)
             ref_a = _fingerprint(_plain(model, [{**a, "cache_salt": uuid.uuid4().hex}], 16,
                                         edits=[], logprobs=True)[0])

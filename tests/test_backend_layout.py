@@ -176,6 +176,47 @@ def test_no_coalesce_configs_turn_off_the_engines_coalescer(monkeypatch, config,
     assert be.coalesce is coalesce and run.engine.params["coalesce"] is coalesce
     assert "coalesce" not in be._engine_kwargs()
 
+
+@pytest.mark.parametrize("config,coalesce,batched", [
+    ("paper/opt/taps", True, True), ("paper/opt/taps/no-batched", True, False),
+    ("paper/opt/taps/no-coalesce", False, False), ("paper/opt/taps/tp4/no-batched", True, False),
+    ("paper/async/opt/taps/tp4", True, True), ("paper/opt/taps/pp2-tp4/no-elision", True, True)])
+def test_batched_configs_reach_the_backend_and_the_run_record(monkeypatch, config, coalesce, batched):
+    import importlib
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("NNSIGHT_VLLM_COALESCE", raising=False)
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", json.dumps(layout.config(f"nnsight-vllm/{config}").options))
+    opt = importlib.import_module("backends.nnsight-vllm.backend_opt")
+    monkeypatch.setattr(opt, "spec_taps", lambda spec: ["decoder_blocks.3.output"])
+    be, run = importlib.import_module("backends.nnsight-vllm.backend").create_backend(
+        SimpleNamespace(vllm_kwargs={}))
+    assert be.coalesce is coalesce and be.batched is batched
+    assert run.engine.params["batched"] is batched
+    assert "batched" not in be._engine_kwargs()
+
+    # an nnsight whose model.edit takes no `batched` is refused at load, not run unbatched
+    def edit(*, name=None):
+        pass
+
+    if batched:
+        with pytest.raises(RuntimeError, match="batched"):
+            be._check_batched(SimpleNamespace(edit=edit))
+    be._check_batched(SimpleNamespace(edit=lambda *, name=None, batched=False: None))
+
+
+def test_batched_is_refused_outside_the_opt_modes(monkeypatch):
+    import importlib
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", json.dumps({**layout.config("nnsight-vllm/paper").options,
+                                                         "batched": True}))
+    with pytest.raises(ValueError, match="batched"):
+        importlib.import_module("backends.nnsight-vllm.backend").create_backend(
+            SimpleNamespace(vllm_kwargs={}))
+
 def test_async_opt_installs_and_clears_edits_on_the_engine_loop():
     import asyncio
     import importlib
