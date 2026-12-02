@@ -5,10 +5,10 @@
 # commit on vLLM 0.19.1).
 images:
   default: {}
-  0-7: {VLLM_IMAGE: vllm/vllm-openai:v0.15.1, NNSIGHT_REF: aef51decb1d45f26a830b9ff9a0e2b34f46e1842}
-  0-8-1: {VLLM_IMAGE: vllm/vllm-openai:v0.27.1, NNSIGHT_REF: aef51decb1d45f26a830b9ff9a0e2b34f46e1842}
+  0-7: {VLLM_IMAGE: vllm/vllm-openai:v0.15.1, NNSIGHT_REF: 884bd1c7b0dbd53be01ade6a18843078d90367b4}
+  0-8-1: {VLLM_IMAGE: vllm/vllm-openai:v0.27.1, NNSIGHT_REF: de7fec4d207fc8e0deacaa44fb68f8d0412506ef}
   # 0.8.2 requires vllm>=0.27.1,<0.28
-  0-8-2: {VLLM_IMAGE: vllm/vllm-openai:v0.27.1, NNSIGHT_REF: aef51decb1d45f26a830b9ff9a0e2b34f46e1842}
+  0-8-2: {VLLM_IMAGE: vllm/vllm-openai:v0.27.1, NNSIGHT_REF: b0f3b648722455ef406334b0849f79639c352ece}
   # the development commit on vLLM 0.28.0
   0-28-0: {VLLM_IMAGE: vllm/vllm-openai:v0.28.0}
   # the SOMNA paper branch (khaiwang/nnsight `paper`, which requires vllm>=0.33,<0.34) with the
@@ -64,7 +64,7 @@ configs:
   # `batched: true` (backend.py): the opt cells install with model.edit(batched=True), one worker
   # per engine step over all the requests running the edit
   paper/opt/taps: {image: paper, options: {<<: *paper, mode: opt, taps: auto, batched: true}}
-  paper/async/opt/taps: {image: paper, options: {<<: *paper, mode: async-opt, taps: auto}}
+  paper/async/opt/taps: {image: paper, options: {<<: *paper, mode: async-opt, taps: auto, batched: true}}
   # the paper engines with site-level coalescing off (`coalesce: false`, backend.py), and the opt
   # engines with coalescing on and one worker per request (`batched: false`)
   paper/no-coalesce: {image: paper, options: {<<: *paper, coalesce: false}}
