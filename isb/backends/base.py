@@ -155,3 +155,38 @@ class Backend:
 
     def teardown(self, model) -> None:
         pass
+
+
+_NORM_EPS_ATTRS = ("rms_norm_eps", "layer_norm_epsilon", "norm_eps")
+
+
+def config_text(config):
+    """Text sub-config when a multimodal wrapper config nests it under `text_config`."""
+    return getattr(config, "text_config", config)
+
+
+def config_layer_count(config) -> int:
+    return int(config_text(config).num_hidden_layers)
+
+
+def config_hidden_size(config) -> int:
+    return int(config_text(config).hidden_size)
+
+
+def config_vocab_size(config) -> int:
+    return int(config_text(config).vocab_size)
+
+
+def config_attention_heads(config) -> int:
+    return int(config_text(config).num_attention_heads)
+
+
+def config_norm_eps(config) -> float:
+    """Normalization epsilon across HF configs (RMSNorm / LayerNorm / NemotronH)."""
+    text = config_text(config)
+    for owner in (text, config):
+        for attr in _NORM_EPS_ATTRS:
+            val = getattr(owner, attr, None)
+            if val is not None:
+                return float(val)
+    raise AttributeError(f"{type(config).__name__} has none of {_NORM_EPS_ATTRS}")

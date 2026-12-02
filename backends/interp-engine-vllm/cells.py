@@ -101,8 +101,8 @@ def _final_logits(model, ids, specs=None):
     return model.engine.decode_residuals(last).float()
 
 
-@cell("logit_lens", family="llama", backend="interp_engine")
-def logit_lens(be, model, units, *, layers="all", check=False):
+@cell("logit_lens", family="*", backend="interp_engine")
+def logit_lens(be, model, m, units, *, layers="all", check=False):
     """Each layer's `resid_post` at every prompt's last token decoded in the worker: a timed call
     uses `decode_residuals_topk(..., top_n=1)` so only `[n_layers, B, 1]` top-1 token ids cross
     `collective_rpc` (`vllm_backend.py`, `decode_residuals_topk`), while a check call returns the
@@ -136,8 +136,8 @@ def _jlens_maps(model, transport, d):
     return maps
 
 
-@cell("jacobian_lens", family="llama", backend="interp_engine")
-def jacobian_lens(be, model, units, *, layers="all", position="last", transport=None):
+@cell("jacobian_lens", family="*", backend="interp_engine")
+def jacobian_lens(be, model, m, units, *, layers="all", position="last", transport=None):
     """interp-engine's Jacobian lens (`layer_logits`, lens.py) applies a caller's transport on the
     client to the fp32 residual (`transport(residual.float(), layer)`) and decodes it with the
     model's own final norm and unembedding, but on vLLM it reads the residual through native
@@ -162,8 +162,8 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     return logits.reshape(len(idx), len(units), -1)                          # [n_layers, B, vocab]
 
 
-@cell("residual_readout", family="llama", backend="interp_engine")
-def residual_readout(be, model, units, *, layers):
+@cell("residual_readout", family="*", backend="interp_engine")
+def residual_readout(be, model, m, units, *, layers):
     """`resid_post.{i}` (`hidden + residual` after layer i) at each prompt's last token, in the
     engine's dtype as `capture` returns it on CPU: [len(layers), B, d_model]. On 1.12.0 every
     prompt row crosses (its capture takes no position); from 1.13 the request names the row
@@ -171,8 +171,8 @@ def residual_readout(be, model, units, *, layers):
     return _rows(model, _ids(model, units), [i % model.n_layers for i in layers])
 
 
-@cell("attention_pattern", family="llama", backend="interp_engine")
-def attention_pattern(be, model, units, *, layers="all", check=False):
+@cell("attention_pattern", family="*", backend="interp_engine")
+def attention_pattern(be, model, m, units, *, layers="all", check=False):
     """`capture_attention` (protocol.py): vLLM's paged kernel never forms the probabilities, so the
     worker records post-RoPE q/k at each layer's attention op (a forward pre-hook on
     `self_attn.attn`, vllm_capture/attn.py) and the client rebuilds the scores, expanding the KV
@@ -182,6 +182,8 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
     call returns the last query's row of `probs` as the client computes it (fp32),
     `[n_layers, B, n_heads, k_len]`; a check call returns its log, like the reference, a zero
     probability floored at the dtype's smallest normal before the log."""
+    if m.attn_name is None:
+        raise Unsupported(f"family {m.family!r} has no uniform within-block attention submodule")
     if be.backend == "vllm-static":
         raise Unsupported("vllm-static serves capture_attention only from Address('attn', layer) "
                           "taps declared at load; static_points='auto' declares resid_post alone, "
@@ -324,8 +326,8 @@ def _mean_norm_specs(model, ids, *, layer, direction, alpha):
         operations=[AddSpec(vector=direction, scale=alpha * norm)])}) for norm in norms]
 
 
-@cell("steering", family="llama", backend="interp_engine")
-def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="mean_norm",
+@cell("steering", family="*", backend="interp_engine")
+def steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="mean_norm",
              check=False):
     """A timed call returns each unit's greedy next token `[B, 1]` from one steered one-token
     generation per prompt, a check call the next-token logits `[B, vocab]`; at `alpha=0` the
@@ -349,8 +351,8 @@ def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="
     return _final_logits(model, ids, specs) if check else _next_tokens(model, ids, specs)
 
 
-@cell("gen_steering", family="llama", backend="interp_engine")
-def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
+@cell("gen_steering", family="*", backend="interp_engine")
+def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm", check=False):
     """The lens's norm-scaled steer (`_lens_steer`) over a greedy generation of `new_tokens` per
     prompt: a timed call returns the generated tokens `[new_tokens, B, 1]`, a check call each
@@ -376,8 +378,8 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
                                              alpha=alpha, max_tokens=new_tokens))
 
 
-@cell("activation_patching", family="llama", backend="interp_engine")
-def activation_patching(be, model, units, *, layer=6, patch=True, positions="all", check=False):
+@cell("activation_patching", family="*", backend="interp_engine")
+def activation_patching(be, model, m, units, *, layer=6, patch=True, positions="all", check=False):
     """A timed call returns the greedy next token `[B, 1]` of each corrupt prompt's patched
     one-token generation (`generate_steps`), a check call its next-token logits `[B, vocab]`;
     `patch=False` runs the corrupt prompts unpatched. `positions="last"` adds (clean - corrupt) at
@@ -416,22 +418,22 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
     return model.engine.decode_residuals(rows).float()                       # [B, vocab]
 
 
-@cell("ablation", family="llama", backend="interp_engine")
-def ablation(be, model, units, *, layer=6, target="mlp", check=False):
+@cell("ablation", family="*", backend="interp_engine")
+def ablation(be, model, m, units, *, layer=6, target="mlp", check=False):
     """`target="none"` (the baseline) runs the prompts unablated: a timed call returns each unit's
     greedy next token `[B, 1]`, a check call the next-token logits `[B, vocab]`. Zeroing a
     component is unsupported."""
     if target != "none":
-        raise Unsupported(f"{target}_out is writable per request, but every write op acts along "
-                          f"given directions (add, norm-scaled add, orthogonal rescale, projection "
-                          f"cap, ablate, swap); zeroing the whole output would take d_model "
-                          f"single-direction removals")
+        raise Unsupported(f"zeroing {target} output is not expressible: interp-engine's per-request "
+                          f"SteeringSpec ops (add, norm-scaled add, orthogonal rescale, projection "
+                          f"cap, ablate, swap) act along given 1D directions rather than zeroing a "
+                          f"whole module output")
     ids = _ids(model, units)
     return _final_logits(model, ids) if check else _next_tokens(model, ids)
 
 
-@cell("activation_harvest", family="llama", backend="interp_engine")
-def activation_harvest(be, model, units, *, layer=None, layers=None, export=True):
+@cell("activation_harvest", family="*", backend="interp_engine")
+def activation_harvest(be, model, m, units, *, layer=None, layers=None, export=True):
     """The documented batch capture, `run_with_cache` over a padded batch and its mask
     (`interp_engine/capture.py`; from 1.13 the same function is also named `capture`, and
     `run_with_cache` stays as its alias): on vLLM each row runs unpadded as its own `capture`
@@ -456,8 +458,8 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
     return valid if layers is None else valid.unflatten(0, (len(points), -1))
 
 
-@cell("gen_capture", family="llama", backend="interp_engine")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True):
+@cell("gen_capture", family="*", backend="interp_engine")
+def gen_capture(be, model, m, units, *, layer, new_tokens, export=True):
     """`capture_generation` returns the point at prompt and generated positions,
     [prompt_len + generated_len - 1, d_model] on CPU (`protocol.py`); the rows from the last prompt
     token on are the newest position of each decode step, returned as [new_tokens, B, d_model].

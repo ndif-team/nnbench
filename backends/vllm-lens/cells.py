@@ -16,9 +16,9 @@ unit axis at dim -2, attention patterns at dim -3 (before heads and keys). Under
 parallelism every rank runs each hook on the replicated stream and the plugin merges the ranks'
 `ctx.saved` dicts, so readouts are computed and kept on rank 0 only (`_rank0`).
 
-Registered for family "llama" (vLLM module paths `model.norm`, `lm_head`; vLLM-Lens 1.2.1 finds
-decoder layers only under `model.layers`-style trees, `_get_layers`, and 1.3.0 from the attention
-modules vLLM registers, `_discover_layer_modules`).
+Family-generic via `m.for_backend("vllm")` (vLLM-Lens 1.2.1 finds decoder layers under
+`model.layers` or `language_model.model.layers`, `_get_layers`, and 1.3.0 from attention modules,
+`_discover_layer_modules`).
 
 1.3.0 adds a capture of the attention kernel's query and key (`output_qk`), which the
 attention-pattern cell reads when that release is installed (`_QK`).
@@ -31,6 +31,7 @@ import cloudpickle
 import torch
 import torch.nn.functional as F
 
+from isb.backends.base import config_hidden_size
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
@@ -65,14 +66,27 @@ def _append(ctx, key, value):
     ctx.saved.setdefault(key, []).append(value)
 
 
-def _unembed(ctx, x):
+def _attr(obj, path: str):
+    """Resolve a dotted attribute path inside a worker closure without importing host modules."""
+    for name in path.split("."):
+        obj = getattr(obj, name)
+    return obj
+
+
+def _view_paths(m) -> tuple[str, str]:
+    """`(norm_path, head_weight_param)` for `m` on vLLM (resolved host-side to plain strings)."""
+    view = m.for_backend("vllm")
+    return view.norm_path, f"{view.head_path}.weight"
+
+
+def _unembed(ctx, x, norm_path: str, head_weight: str):
     """Logits of the rows `x`: final norm, then the unembedding, in the engine's dtype on the GPU."""
-    return F.linear(ctx.model.model.norm(x), ctx.get_parameter("lm_head.weight"))
+    return F.linear(_attr(ctx.model, norm_path)(x), ctx.get_parameter(head_weight))
 
 
-def _readout(ctx, h):
+def _readout(ctx, h, norm_path: str, head_weight: str):
     """Next-token logits of the last row: final norm, then the unembedding. Runs on the worker."""
-    return _unembed(ctx, h[-1:]).float().cpu()
+    return _unembed(ctx, h[-1:], norm_path, head_weight).float().cpu()
 
 
 def _hooked(model, prompts, fns, layers, *, max_tokens=1, extra=None):
@@ -126,24 +140,26 @@ def _hook_args(fns, layers):
     return [{"apply_hooks": [Hook(fn=fn, layer_indices=sorted(set(layers)))]} for fn in fns]
 
 
-def _direction(model, token_id):
+def _direction(model, m, token_id):
     """The target token's unit unembedding row, fetched once from the worker through a hook."""
     if token_id not in model.directions:
+        _, head_weight = _view_paths(m)
+
         def fetch(ctx, h):
             if _rank0():
-                ctx.saved["row"] = ctx.get_parameter("lm_head.weight")[token_id].float().cpu()
+                ctx.saved["row"] = ctx.get_parameter(head_weight)[token_id].float().cpu()
         (saved,) = _hooked(model, [" "], [fetch], [0])
         model.directions[token_id] = F.normalize(saved["row"], dim=0)
     return model.directions[token_id]
 
 
-def _norm_matched(model, token_id, layers, alpha):
+def _norm_matched(model, m, token_id, layers, alpha):
     """vLLM-Lens's own per-token form: SteeringVector(norm_match=True) adds
     scale * ||h|| * v / ||v|| at every forward of each of `layers`, with ||h|| from the summed
     stream."""
     from vllm_lens import SteeringVector
 
-    direction = _direction(model, token_id)
+    direction = _direction(model, m, token_id)
     vector = SteeringVector(activations=direction.expand(len(layers), -1).contiguous(),
                             layer_indices=list(layers), scale=alpha, norm_match=True)
     return {"apply_steering_vectors": [vector]}
@@ -160,27 +176,27 @@ def mean_norms(model, prompts, layers):
     return [sum(s[f"norm{i}"] for s in saved) / len(saved) for i in layers]
 
 
-def _fixed_vectors(model, token_id, layers, strengths):
+def _fixed_vectors(model, m, token_id, layers, strengths):
     """vLLM-Lens's documented steering form with fixed vectors (README "Steering vectors"):
     SteeringVector adds `scale * activations[i]` to the summed stream at `layer_indices[i]` on every
     forward (`_worker_ext._apply_steering`, norm_match off); row i is `strengths[i]` times the
     target's unit unembedding row."""
     from vllm_lens import SteeringVector
 
-    direction = _direction(model, token_id)
+    direction = _direction(model, m, token_id)
     vector = SteeringVector(activations=torch.stack([s * direction for s in strengths]),
                             layer_indices=list(layers), scale=1.0)
     return {"apply_steering_vectors": [vector]}
 
 
-def _read_last(last):
+def _read_last(last, norm_path: str, head_weight: str):
     def read(ctx, h):
         if ctx.layer_idx == last and _rank0():
-            _append(ctx, "rows", _readout(ctx, h))
+            _append(ctx, "rows", _readout(ctx, h, norm_path, head_weight))
     return read
 
 
-def _transplant(clean, layer, positions, last):
+def _transplant(clean, layer, positions, last, norm_path: str, head_weight: str):
     """Replace the request's residual at `layer` with its clean snapshot (`None`: no patch), and
     read the next-token logits at `last` (`None`: no read). With the read (a check call), a
     transplant the hook returns leaves `ctx.saved["patched"]`: a hook that raises is logged and
@@ -196,13 +212,13 @@ def _transplant(clean, layer, positions, last):
                 ctx.saved["patched"] = True
             return patched
         if ctx.layer_idx == last and _rank0():
-            _append(ctx, "rows", _readout(ctx, h))
+            _append(ctx, "rows", _readout(ctx, h, norm_path, head_weight))
         return None
     return transplant
 
 
-@cell("logit_lens", family="llama", backend="vllm_lens")
-def logit_lens(be, model, units, *, layers="all", check=False):
+@cell("logit_lens", family="*", backend="vllm_lens")
+def logit_lens(be, model, m, units, *, layers="all", check=False):
     """A Hook on every read layer projects the request's last row through the final norm and the
     unembedding on the worker and copies it to the host, as in vLLM-Lens's logit-lens example:
     a timed call keeps each layer's top-1 token id, `[n_layers, B, 1]`, a check call the logits in
@@ -210,11 +226,12 @@ def logit_lens(be, model, units, *, layers="all", check=False):
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     hooked = sorted(set(idx))
+    norm_path, head_weight = _view_paths(m)
 
     def lens(ctx, h):
         if _rank0():
-            _append(ctx, "rows", _readout(ctx, h) if check
-                    else _unembed(ctx, h[-1:]).argmax(-1, keepdim=True).cpu())
+            _append(ctx, "rows", _readout(ctx, h, norm_path, head_weight) if check
+                    else _unembed(ctx, h[-1:], norm_path, head_weight).argmax(-1, keepdim=True).cpu())
 
     saved = _hooked(model, units, [lens] * len(units), hooked)
     expected = len(hooked) if check else None
@@ -243,7 +260,7 @@ def _generated_tokens(model, prompts, extra=None, *, new_tokens=1, keep_persiste
     return torch.tensor([list(out.outputs[0].token_ids) for out in outs])
 
 
-def _mean_norm_fn(layers, direction, share, last):
+def _mean_norm_fn(layers, direction, share, last, norm_path: str, head_weight: str):
     """The mean-norm steer as a Hook function: at each of `layers` add `share` times the request's
     mean per-token norm of the stream that layer sees (earlier writes included) along `direction`,
     which moves onto the stream's device and dtype at the first steered layer; at `last` read the
@@ -258,12 +275,12 @@ def _mean_norm_fn(layers, direction, share, last):
                 moved.append(direction.to(device=h.device, dtype=h.dtype))
             return h + (share * h.norm(dim=-1).mean()) * moved[0]
         if ctx.layer_idx == last and _rank0():
-            _append(ctx, "rows", _readout(ctx, h))
+            _append(ctx, "rows", _readout(ctx, h, norm_path, head_weight))
         return None
     return steer
 
 
-def _steer_args(be, model, units, steered, target, alpha, scale_by):
+def _steer_args(be, model, m, units, steered, target, alpha, scale_by):
     """The extra_args that steer a request toward `target` at the `steered` layers, built once per
     loaded engine and kept on `model.steers`, so warm-up calls build them and the timed and check
     calls carry the same objects. "calibrated_mean_norm" and "token_norm" are SteeringVectors
@@ -279,17 +296,19 @@ def _steer_args(be, model, units, steered, target, alpha, scale_by):
         if scale_by == CALIBRATED:
             strengths = calibrated_strengths(be, model, steered, alpha, units,
                                              functools.partial(mean_norms, model))
-            model.steers[key] = _fixed_vectors(model, token_id, steered, strengths)
+            model.steers[key] = _fixed_vectors(model, m, token_id, steered, strengths)
         elif scale_by == "token_norm":
-            model.steers[key] = _norm_matched(model, token_id, steered, share)
+            model.steers[key] = _norm_matched(model, m, token_id, steered, share)
         else:
-            fn = _mean_norm_fn(steered, _direction(model, token_id), share, model.n_layers - 1)
+            norm_path, head_weight = _view_paths(m)
+            fn = _mean_norm_fn(steered, _direction(model, m, token_id), share, model.n_layers - 1,
+                               norm_path, head_weight)
             model.steers[key] = {"apply_hooks": [Hook(fn=fn, layer_indices=sorted(set(steered)))]}
     return model.steers[key]
 
 
-@cell("steering", family="llama", backend="vllm_lens")
-def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
+@cell("steering", family="*", backend="vllm_lens")
+def steering(be, model, m, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
              scale_by="mean_norm", check=False):
     """`layers` steers every listed layer in the one forward (and `layer` is ignored), each with
     `alpha / len(layers)`; `scale_by="calibrated_mean_norm"` adds fixed vectors whose norms one
@@ -302,18 +321,19 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
     steered = [i % model.n_layers for i in (layers if layers is not None else [layer])]
     if alpha != 0 and last in steered:
         raise ValueError(f"steer layers {steered} include the read-out layer; pick layers < {last}")
-    steer = _steer_args(be, model, units, steered, target, alpha, scale_by) if alpha != 0 else None
+    steer = _steer_args(be, model, m, units, steered, target, alpha, scale_by) if alpha != 0 else None
     if not check:
         return _generated_tokens(model, units, steer)                              # [B, 1]
     if steer is not None and "apply_hooks" in steer:      # the mean-norm Hook, on `last` too
         (hook,) = steer["apply_hooks"]
         return _logits(_hooked(model, units, [hook.fn] * len(units), [*steered, last]))
-    return _logits(_hooked(model, units, [_read_last(last)] * len(units), [last],
-                           extra=steer))                                           # [B, vocab]
+    norm_path, head_weight = _view_paths(m)
+    return _logits(_hooked(model, units, [_read_last(last, norm_path, head_weight)] * len(units),
+                           [last], extra=steer))                                   # [B, vocab]
 
 
-@cell("gen_steering", family="llama", backend="vllm_lens")
-def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
+@cell("gen_steering", family="*", backend="vllm_lens")
+def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm", check=False):
     """The steering cell's steer at `layer` (`_steer_args`: each token's norm for "token_norm", the
     mean norm for any other scale) on every forward of a greedy `new_tokens`-step decode, or at
@@ -323,20 +343,21 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
     layer = layer % model.n_layers
     last = model.n_layers - 1
     scale = "token_norm" if scale_by == "token_norm" else "mean_norm"
-    steer = _steer_args(be, model, units, [layer], target, alpha, scale) if alpha != 0 else None
+    steer = _steer_args(be, model, m, units, [layer], target, alpha, scale) if alpha != 0 else None
     if not check:
         return _generated_tokens(model, units, steer, new_tokens=new_tokens).t().unsqueeze(-1)
     if steer is not None and "apply_hooks" in steer:      # the mean-norm Hook, on `last` too
         (hook,) = steer["apply_hooks"]
         saved = _hooked(model, units, [hook.fn] * len(units), [layer, last], max_tokens=new_tokens)
     else:
-        saved = _hooked(model, units, [_read_last(last)] * len(units), [last],
-                        max_tokens=new_tokens, extra=steer)
+        norm_path, head_weight = _view_paths(m)
+        saved = _hooked(model, units, [_read_last(last, norm_path, head_weight)] * len(units),
+                        [last], max_tokens=new_tokens, extra=steer)
     return _steps(saved, new_tokens)                                            # [new_tokens, B, vocab]
 
 
-@cell("activation_patching", family="llama", backend="vllm_lens")
-def activation_patching(be, model, units, *, layer=6, patch=True, positions="all", check=False):
+@cell("activation_patching", family="*", backend="vllm_lens")
+def activation_patching(be, model, m, units, *, layer=6, patch=True, positions="all", check=False):
     """Capture every clean residual at `layer` with output_residual_stream, then replace each
     corrupt run's residual there with its pair's (`patch=False`: the corrupt runs alone). A timed
     call sends the transplant alone and returns each corrupt request's generated token, `[B, 1]`;
@@ -354,11 +375,12 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
                                 extra_args={"output_residual_stream": [layer]})
         outs = model.llm.generate(clean_prompts, params, use_tqdm=False)
         cleans = [out.activations["residual_stream"][0] for out in outs]      # [prompt_len, hidden]
+    norm_path, head_weight = _view_paths(m)
     if not check:
-        patches = (_hook_args([_transplant(clean, layer, positions, None) for clean in cleans],
-                              [layer]) if patch else None)
+        patches = (_hook_args([_transplant(clean, layer, positions, None, norm_path, head_weight)
+                               for clean in cleans], [layer]) if patch else None)
         return _generated_tokens(model, corrupt_prompts, patches)                  # [B, 1]
-    fns = [_transplant(clean, layer, positions, last) for clean in cleans]
+    fns = [_transplant(clean, layer, positions, last, norm_path, head_weight) for clean in cleans]
     saved = _hooked(model, corrupt_prompts, fns, [layer, last] if patch else [last])
     if patch and not all(s.get("patched") for s in saved):
         raise ValueError("a transplant raised in its hook, which vLLM-Lens logs and skips, so the "
@@ -367,8 +389,8 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
     return _logits(saved)
 
 
-@cell("ablation", family="llama", backend="vllm_lens")
-def ablation(be, model, units, *, layer=6, target="mlp", check=False):
+@cell("ablation", family="*", backend="vllm_lens")
+def ablation(be, model, m, units, *, layer=6, target="mlp", check=False):
     """The baseline alone (`target="none"`): a timed call is the plain request and returns each
     request's generated token, `[B, 1]`; a check call reads the next-token logits at the last layer,
     `[B, vocab]`."""
@@ -378,10 +400,12 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
     if not check:
         return _generated_tokens(model, units)                                      # [B, 1]
     last = model.n_layers - 1
-    return _logits(_hooked(model, units, [_read_last(last)] * len(units), [last]))
+    norm_path, head_weight = _view_paths(m)
+    return _logits(_hooked(model, units, [_read_last(last, norm_path, head_weight)] * len(units),
+                           [last]))
 
 
-def _prefill_transplant(clean, layer, last):
+def _prefill_transplant(clean, layer, last, norm_path: str, head_weight: str):
     """Replace the request's residual at `layer` with its clean snapshot on the request's first
     forward only (the prefill, which holds the whole prompt), and read the next-token logits at
     `last` (`None`: no read) on every forward. The returned stream is written into the layer's
@@ -398,13 +422,14 @@ def _prefill_transplant(clean, layer, last):
             if tuple(clean.shape) == tuple(h.shape):
                 out = clean.to(device=h.device, dtype=h.dtype)
         if ctx.layer_idx == last and _rank0():
-            _append(ctx, "rows", _unembed(ctx, (h if out is None else out)[-1:]).cpu())
+            _append(ctx, "rows", _unembed(ctx, (h if out is None else out)[-1:],
+                                          norm_path, head_weight).cpu())
         return out
     return transplant
 
 
-@cell("gen_patching", family="llama", backend="vllm_lens")
-def gen_patching(be, model, units, *, layer=9, new_tokens=8, patch=True, check=False):
+@cell("gen_patching", family="*", backend="vllm_lens")
+def gen_patching(be, model, m, units, *, layer=9, new_tokens=8, patch=True, check=False):
     """Capture every clean residual at `layer` with output_residual_stream (`[1, n_prompt, d]` of
     the summed stream per request), then greedily decode each corrupt prompt `new_tokens` steps
     with its pair's clean residual transplanted at the prefill (`patch=False`: without it). A timed
@@ -422,12 +447,13 @@ def gen_patching(be, model, units, *, layer=9, new_tokens=8, patch=True, check=F
                                 extra_args={"output_residual_stream": [layer]})
         outs = model.llm.generate([unit[0] for unit in units], params, use_tqdm=False)
         cleans = [out.activations["residual_stream"][0] for out in outs]      # [prompt_len, d]
+    norm_path, head_weight = _view_paths(m)
     if not check:
-        patches = (_hook_args([_prefill_transplant(clean, layer, None) for clean in cleans],
-                              [layer]) if patch else None)
+        patches = (_hook_args([_prefill_transplant(clean, layer, None, norm_path, head_weight)
+                               for clean in cleans], [layer]) if patch else None)
         tokens = _generated_tokens(model, corrupt_prompts, patches, new_tokens=new_tokens)
         return tokens.t().unsqueeze(-1)                                         # [new_tokens, B, 1]
-    fns = [_prefill_transplant(clean, layer, last) for clean in cleans]
+    fns = [_prefill_transplant(clean, layer, last, norm_path, head_weight) for clean in cleans]
     saved = _hooked(model, corrupt_prompts, fns, [layer, last] if patch else [last],
                     max_tokens=new_tokens)
     for clean, s in zip(cleans, saved):
@@ -449,7 +475,7 @@ def _transport(model, transport, layers):
     if key in model.transports:
         return model.transports[key]
     if isinstance(transport, int):
-        maps = orthogonal(model.config.hidden_size, transport)
+        maps = orthogonal(config_hidden_size(model.config), transport)
     elif isinstance(transport, torch.Tensor):
         maps = transport
     else:
@@ -461,7 +487,7 @@ def _transport(model, transport, layers):
     return maps
 
 
-def _jlens_fn(maps, layers, position):
+def _jlens_fn(maps, layers, position, norm_path: str, head_weight: str):
     """The J-lens readout of the request's row at `position` (an index into its own prompt tokens,
     the prefill's slice): `J_l @ h` in the stream's dtype, then the final norm and the unembedding,
     one full-vocab row per layer copied to the host, as in vLLM-Lens's jacobian-lens example. The
@@ -478,12 +504,12 @@ def _jlens_fn(maps, layers, position):
                 on_device.append(maps.to(h.device))
             J = on_device[0] if maps.dim() == 2 else on_device[0][slot[ctx.layer_idx]]
             x = x @ J.T
-        _append(ctx, "rows", _unembed(ctx, x).cpu())
+        _append(ctx, "rows", _unembed(ctx, x, norm_path, head_weight).cpu())
     return read
 
 
-@cell("jacobian_lens", family="llama", backend="vllm_lens")
-def jacobian_lens(be, model, units, *, layers="all", position="last", transport=None,
+@cell("jacobian_lens", family="*", backend="vllm_lens")
+def jacobian_lens(be, model, m, units, *, layers="all", position="last", transport=None,
                   check=False):
     """The J-lens readout in the form of vLLM-Lens's jacobian-lens example
     (examples/jacobian_lens.py, `run_jlens`): a Hook on the read layers whose closure carries the
@@ -496,8 +522,9 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     hooked = sorted(set(idx))                         # the order the hook fires and appends in
     maps = _transport(model, transport, hooked)
+    norm_path, head_weight = _view_paths(m)
     positions = [locate(model.tokenizer, unit, position) for unit in units]
-    by_pos = {pos: _jlens_fn(maps, hooked, pos) for pos in set(positions)}
+    by_pos = {pos: _jlens_fn(maps, hooked, pos, norm_path, head_weight) for pos in set(positions)}
     saved = _hooked(model, units, [by_pos[pos] for pos in positions], hooked)
     expected = len(hooked) if check else None
     stacked = torch.stack([torch.cat(_rows(s, expected)) for s in saved], dim=1)
@@ -516,8 +543,8 @@ def _last_row_stack(last):
     return read
 
 
-@cell("residual_readout", family="llama", backend="vllm_lens")
-def residual_readout(be, model, units, *, layers):
+@cell("residual_readout", family="*", backend="vllm_lens")
+def residual_readout(be, model, m, units, *, layers):
     """The residual stream after each listed layer at each prompt's last token,
     `[len(layers), B, d]` in the engine's dtype. A Hook on the listed layers sees the summed
     stream (hidden + residual after the layer, `_worker_ext.py`, `_hook_inner`) of its request's
@@ -531,8 +558,8 @@ def residual_readout(be, model, units, *, layers):
     return _in_order(stacked, hooked, read)                                 # [len(layers), B, d]
 
 
-@cell("attention_pattern", family="llama", backend="vllm_lens")
-def attention_pattern(be, model, units, *, layers="all", check=False):
+@cell("attention_pattern", family="*", backend="vllm_lens")
+def attention_pattern(be, model, m, units, *, layers="all", check=False):
     """vLLM-Lens 1.3.0's attention read (README "Attention pattern capture"): `output_qk` records
     the post-RoPE query and key at the input of each listed layer's attention kernel, each
     request's own token slice (`_worker_ext.py`, `_qk_hook_inner`: a forward pre-hook on vLLM's
@@ -548,6 +575,8 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
                           "each layer of `_get_layers`) and hands a hook the layer's hidden-state "
                           "slice; it has no capture of the attention module's query and key (Q/K "
                           "capture, `output_qk` and `vllm_lens/attention.py`, arrives in 1.3.0)")
+    if m.attn_name is None:
+        raise Unsupported(f"family {m.family!r} has no uniform within-block attention submodule")
     from vllm import SamplingParams
     from vllm_lens.attention import attention_patterns
 
@@ -575,8 +604,8 @@ def _captured(model, prompts, layers, max_tokens, export):
     return model.llm.generate(list(prompts), params, use_tqdm=False)
 
 
-@cell("activation_harvest", family="llama", backend="vllm_lens")
-def activation_harvest(be, model, units, *, layer=None, layers=None, export=True):
+@cell("activation_harvest", family="*", backend="vllm_lens")
+def activation_harvest(be, model, m, units, *, layer=None, layers=None, export=True):
     """The documented activation capture, `output_residual_stream`, on one generate call for the
     whole batch. At every forward the worker copies each request's slice of the summed stream
     (hidden + residual after the layer) to host memory (`_worker_ext.py`, `_hook_inner` phase 3),
@@ -596,8 +625,8 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
     return stacked if layers is not None else stacked[0]          # [len(layers), tokens, d] or [tokens, d]
 
 
-@cell("gen_capture", family="llama", backend="vllm_lens")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False):
+@cell("gen_capture", family="*", backend="vllm_lens")
+def gen_capture(be, model, m, units, *, layer, new_tokens, export=True, check=False):
     """The same capture over a greedy decode: it appends every decode step's row and is trimmed to
     n_prompt + n_gen - 1 positions (`_finalize_offline_outputs`). The rows from the last prompt
     token on are the newest position of each step, the rows the nnsight cell reads; a check call
@@ -613,13 +642,61 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False
     return torch.stack(rows, dim=1)                              # [new_tokens, B, d] or [.., B, 1]
 
 
+def _das_hook(src, R, k, layer, last, norm_path: str, head_weight: str):
+    """Apply a rotated k-dimensional subspace interchange at (layer, last position), and read the
+    next-token logits at `last` when `last is not None` (check call)."""
+    def interchange(ctx, h):
+        if ctx.layer_idx == layer:
+            Rd = R.to(device=h.device, dtype=h.dtype)
+            src_d = src.to(device=h.device, dtype=h.dtype).reshape(1, Rd.shape[0])
+            rot = h[-1:] @ Rd
+            rot_src = src_d @ Rd
+            mixed = torch.cat([rot_src[:, :k], rot[:, k:]], dim=-1)
+            patched = torch.cat([h[:-1], mixed @ Rd.T], dim=0)
+            if last is not None:
+                ctx.saved["patched"] = True
+            return patched
+        if ctx.layer_idx == last and _rank0():
+            _append(ctx, "rows", _readout(ctx, h, norm_path, head_weight))
+    return interchange
+
+
 @cell("das", family="*", backend="vllm_lens")
-def das(be, model, m, units, *, train=0, **kwargs):
+def das(be, model, m, units, *, layer=6, k=64, train=0, batch=16, heldout=8,
+        lr=1e-3, seed=0, check=False):
+    """DAS apply (`train=0`) via vLLM-Lens's general Hook closure: capture each source prompt's
+    last-token residual at `layer`, then apply the seeded orthogonal subspace interchange on the
+    base prompt. Training (`train > 0`) requires autograd and stays Unsupported."""
     if train:
         raise Unsupported("vLLM workers run under torch.inference_mode() and vLLM-Lens exposes "
                           "forward hooks only, with no autograd backward graph to fit a rotation")
-    raise Unsupported("vLLM-Lens's declarative SteeringVector API adds or scales 1D directions; "
-                      "rotated k-dimensional subspace interchange is not a built-in primitive")
+    if len(units) <= heldout:
+        raise ValueError(f"need more than heldout={heldout} units, got {len(units)}")
+    from vllm import SamplingParams
+    from isb.backends.base import config_hidden_size
+    from isb.methodologies.das import _rotation
+
+    layer = layer % model.n_layers
+    last = model.n_layers - 1
+    eval_units = units[-heldout:]
+    src_prompts = [u[1] for u in eval_units]
+    base_prompts = [u[0] for u in eval_units]
+
+    params = SamplingParams(max_tokens=1, **_GREEDY,
+                            extra_args={"output_residual_stream": [layer]})
+    outs = model.llm.generate(src_prompts, params, use_tqdm=False)
+    srcs = [out.activations["residual_stream"][0][-1:] for out in outs]
+    R = _rotation(config_hidden_size(model.config), seed)
+    norm_path, head_weight = _view_paths(m)
+    if not check:
+        hooks = _hook_args([_das_hook(src, R, k, layer, None, norm_path, head_weight)
+                            for src in srcs], [layer])
+        return _generated_tokens(model, base_prompts, hooks)
+    fns = [_das_hook(src, R, k, layer, last, norm_path, head_weight) for src in srcs]
+    saved = _hooked(model, base_prompts, fns, [layer, last])
+    if not all(s.get("patched") for s in saved):
+        raise ValueError("a DAS hook raised in the worker, so the base run came back unpatched")
+    return _logits(saved)
 
 
 @cell("attribution_patching", family="*", backend="vllm_lens")

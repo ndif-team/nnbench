@@ -174,6 +174,8 @@ def returned_bytes(obj) -> int:
         torch = None
     if torch is not None and isinstance(obj, torch.Tensor):
         return obj.numel() * obj.element_size()
+    if hasattr(obj, "exported_bytes"):
+        return int(obj.exported_bytes)
     if isinstance(obj, dict):
         return sum(returned_bytes(v) for v in obj.values())
     if isinstance(obj, (list, tuple)):

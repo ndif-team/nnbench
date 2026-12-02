@@ -614,18 +614,21 @@ def test_interp_engine_timed_logit_lens_uses_worker_topk(monkeypatch):
             calls.append(("full", tuple(residuals.shape)))
             return torch.randn(residuals.shape[0], 32)
 
+    from isb.profiles import PROFILES
+
     monkeypatch.setitem(sys.modules, "interp_engine", SimpleNamespace(to_address=lambda p: p))
     m = SimpleNamespace(
         n_layers=4, config=SimpleNamespace(hidden_size=8),
         tokenizer=lambda s: {"input_ids": [1, 2, 3]},
         engine=FakeSync(), maps={}, directions={},
     )
-    out_timed = ie_cells.logit_lens(None, m, ["a", "b"], layers=[-1, 1], check=False)
+    llama = PROFILES["llama"]
+    out_timed = ie_cells.logit_lens(None, m, llama, ["a", "b"], layers=[-1, 1], check=False)
     assert out_timed.shape == (2, 2, 1) and out_timed.dtype == torch.int64
     assert calls == [("topk", (4, 8), 1)]
 
     calls.clear()
-    out_check = ie_cells.logit_lens(None, m, ["a", "b"], layers=[-1, 1], check=True)
+    out_check = ie_cells.logit_lens(None, m, llama, ["a", "b"], layers=[-1, 1], check=True)
     assert out_check.shape == (2, 2, 32) and out_check.dtype == torch.float32
     assert calls == [("full", (4, 8))]
 

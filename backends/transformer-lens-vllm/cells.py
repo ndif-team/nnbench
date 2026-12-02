@@ -24,6 +24,7 @@ from collections.abc import Mapping
 import torch
 import torch.nn.functional as F
 
+from isb.backends.base import config_norm_eps, config_vocab_size
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
@@ -100,13 +101,20 @@ def _weight(model, name):
     if name not in model.weights:
         driver = model.bridge._driver
         if name == "unembedding":
-            d_vocab = int(model.config.vocab_size)
+            d_vocab = config_vocab_size(model.config)
             cached = getattr(driver, "_unembed", None)
             if cached is not None and cached[0] is not None:
                 weight = cached[0][:d_vocab]
             else:
-                weight = driver.get_param("lm_head.weight")
-                weight = weight if weight is not None else driver.get_param("model.embed_tokens.weight")
+                weight = None
+                for candidate in ("lm_head.weight", "language_model.lm_head.weight",
+                                  "model.embed_tokens.weight",
+                                  "language_model.model.embed_tokens.weight"):
+                    weight = driver.get_param(candidate)
+                    if weight is not None:
+                        break
+                if weight is None:
+                    raise KeyError("no unembedding weight found via driver.get_param")
                 weight = weight.float()[:d_vocab]
             model.weights[name] = weight.float()
             return model.weights[name]
@@ -125,11 +133,18 @@ def _direction(model, target):
     return model.weights[key]
 
 
-def _lens_logits(model, rows):
+def _norm_weight_name(m) -> str:
+    """Dotted parameter name of the final RMSNorm weight on vLLM (`norm_path` + `.weight`)."""
+    return f"{m.for_backend('vllm').norm_path}.weight"
+
+
+def _lens_logits(model, m, rows):
     """The final RMSNorm and the unembedding on the host in fp32, as the driver rebuilds its own
     logits. rows: [..., d_model] fp32."""
-    norm_weight = _weight(model, "model.norm.weight")
-    eps = model.config.rms_norm_eps
+    norm_weight = _weight(model, _norm_weight_name(m))
+    if m.norm_weight_offset:
+        norm_weight = norm_weight + m.norm_weight_offset
+    eps = config_norm_eps(model.config)
     normed = rows * torch.rsqrt(rows.pow(2).mean(-1, keepdim=True) + eps) * norm_weight
     return normed @ _weight(model, "unembedding").T
 
@@ -259,20 +274,20 @@ def _patch_requests(be, model, units, layer, patch, positions):
     return requests
 
 
-@cell("logit_lens", family="llama", backend="transformer_lens")
-def logit_lens(be, model, units, *, layers="all", check=False):
+@cell("logit_lens", family="*", backend="transformer_lens")
+def logit_lens(be, model, m, units, *, layers="all", check=False):
     """Capture every block's output stream, then apply the final RMSNorm and the unembedding on
     the host, as the driver does for its own logits: each layer's top-1 token id
     `[n_layers, B, 1]` for a timed call, the logits `[n_layers, B, vocab]` for a check call."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     rows = _last_rows(be, model, units, [f"blocks.{i}.hook_out" for i in idx]).float()
-    logits = _lens_logits(model, rows)
+    logits = _lens_logits(model, m, rows)
     return logits if check else logits.argmax(-1, keepdim=True)
 
 
-@cell("jacobian_lens", family="llama", backend="transformer_lens")
-def jacobian_lens(be, model, units, *, layers="all", position="last", transport=None):
+@cell("jacobian_lens", family="*", backend="transformer_lens")
+def jacobian_lens(be, model, m, units, *, layers="all", position="last", transport=None):
     """The logit lens at each prompt's readout position (`locate`) with each layer's transport
     applied to the captured block output before the final RMSNorm and the unembedding, all on the
     host in fp32 as the driver rebuilds its own logits."""
@@ -282,18 +297,18 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     names = [f"blocks.{i}.hook_out" for i in idx]
     rows = _last_rows(be, model, units, names, positions).float()
     rows = _transported(rows, _jlens_maps(model, transport, rows.shape[-1]), idx)
-    return _lens_logits(model, rows)                                         # [n_layers, B, vocab]
+    return _lens_logits(model, m, rows)                                      # [n_layers, B, vocab]
 
 
-@cell("residual_readout", family="llama", backend="transformer_lens")
-def residual_readout(be, model, units, *, layers):
+@cell("residual_readout", family="*", backend="transformer_lens")
+def residual_readout(be, model, m, units, *, layers):
     """`blocks.{i}.hook_out` (`hidden + residual` after layer i) at each prompt's last token, in the
     engine's dtype as the driver returns it: [len(layers), B, d_model]."""
     return _last_rows(be, model, units, [f"blocks.{i % model.n_layers}.hook_out" for i in layers])
 
 
-@cell("steering", family="llama", backend="transformer_lens")
-def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
+@cell("steering", family="*", backend="transformer_lens")
+def steering(be, model, m, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
              scale_by="mean_norm", check=False):
     """`add` takes a fixed value, so a strength relative to the stream's own norm needs a capture
     forward per steered layer before the steered forward (`_steer_edits`); `scale_by=
@@ -306,16 +321,16 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
     return torch.cat([read(be, model, prompts, edit) for prompts, edit in requests])
 
 
-@cell("gen_steering", family="llama", backend="transformer_lens")
-def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
+@cell("gen_steering", family="*", backend="transformer_lens")
+def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm"):
     raise Unsupported("the vLLM driver runs one forward per call (max_new_tokens=1 only) and the "
                       "bridge has no generate(); per-step interventions during decoding are not "
                       "expressible")
 
 
-@cell("activation_patching", family="llama", backend="transformer_lens")
-def activation_patching(be, model, units, *, layer=6, patch=True, positions="all", check=False):
+@cell("activation_patching", family="*", backend="transformer_lens")
+def activation_patching(be, model, m, units, *, layer=6, patch=True, positions="all", check=False):
     """`positions="last"`: capture the clean block output, then `set` it at the corrupt run's last
     position (`_patch_requests`). A timed call returns each unit's greedy next token `[B, 1]`, a
     check call the next-token logits `[B, vocab]`, from the same requests (at `patch=False`, the
@@ -325,20 +340,32 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
     return torch.cat([read(be, model, prompts, edit) for prompts, edit in requests])
 
 
-@cell("ablation", family="llama", backend="transformer_lens")
-def ablation(be, model, units, *, layer=6, target="mlp", check=False):
+def _ablation_intervene(model, m, layer, target):
+    if target == "none":
+        return None
+    if target == "mixer" and m.mixer:
+        raise Unsupported(
+            "TransformerLens's vLLM DecoderOnlyOverlay exposes `blocks.{i}.attn.hook_out` and "
+            "`blocks.{i}.mlp.hook_out`, not hybrid `mixer` blocks (overlays/decoder_only.py)"
+        )
+    if {"attn": m.attn_name, "mlp": m.mlp_name}.get(target) is None:
+        raise ValueError(f"family {m.family!r} has no uniform within-block {target!r} submodule")
+    return {f"blocks.{layer % model.n_layers}.{target}.hook_out": {"op": "suppress"}}
+
+
+@cell("ablation", family="*", backend="transformer_lens")
+def ablation(be, model, m, units, *, layer=6, target="mlp", check=False):
     """`suppress` zeroes `blocks.{layer}.{target}.hook_out` (the `self_attn` or `mlp` module
     output) at every position; `target="none"` sends no spec. A timed call returns each unit's
     greedy next token `[B, 1]`, a check call the next-token logits `[B, vocab]`, from the same
     requests."""
-    site = f"blocks.{layer % model.n_layers}.{target}.hook_out"
-    intervene = None if target == "none" else {site: {"op": "suppress"}}
+    intervene = _ablation_intervene(model, m, layer, target)
     read = _final_logits if check else _next_token
     return read(be, model, units, intervene)
 
 
-@cell("activation_harvest", family="llama", backend="transformer_lens")
-def activation_harvest(be, model, units, *, layer=None, layers=None, export=True):
+@cell("activation_harvest", family="*", backend="transformer_lens")
+def activation_harvest(be, model, m, units, *, layer=None, layers=None, export=True):
     """The worker copies each `blocks.{i}.hook_out` buffer to host memory as wire bytes
     (`worker_extension.py`, `tl_read_captures`; the batched path copies every request's rows in the
     hook). Each prompt's valid rows, in prompt order and the engine's dtype: [tokens, d_model], or
@@ -356,8 +383,8 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
     return reads[0] if layers is None else torch.stack(reads)
 
 
-@cell("attention_pattern", family="llama", backend="transformer_lens")
-def attention_pattern(be, model, units, *, layers="all"):
+@cell("attention_pattern", family="*", backend="transformer_lens")
+def attention_pattern(be, model, m, units, *, layers="all"):
     raise Unsupported("the vLLM overlay lists blocks.{i}.attn.hook_pattern, hook_attn_scores, "
                       "hook_q/hook_k and hook_rot_q/hook_rot_k as non-firing (paged attention "
                       "fuses QK^T and softmax, QKVParallelLinear fuses the projections), and "
@@ -365,8 +392,8 @@ def attention_pattern(be, model, units, *, layers="all"):
                       "rebuild them are captured (overlays/decoder_only.py, nonfiring_hooks)")
 
 
-@cell("gen_capture", family="llama", backend="transformer_lens")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True):
+@cell("gen_capture", family="*", backend="transformer_lens")
+def gen_capture(be, model, m, units, *, layer, new_tokens, export=True):
     raise Unsupported("the vLLM driver runs one forward per call (max_new_tokens=1 only) and the "
                       "bridge has no generate(); a read at every decode step is not expressible")
 

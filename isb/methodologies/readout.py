@@ -105,8 +105,10 @@ def head_direction(model, head, token_id):
 
 
 # Checkpoint keys of the unembedding: the head's own, else the tied input embedding.
-_UNEMBED_KEYS = ("lm_head.weight", "model.embed_tokens.weight", "transformer.wte.weight",
-                 "wte.weight", "backbone.embeddings.weight")
+_UNEMBED_KEYS = ("lm_head.weight", "language_model.lm_head.weight",
+                 "model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                 "language_model.model.embed_tokens.weight",
+                 "transformer.wte.weight", "wte.weight", "backbone.embeddings.weight")
 
 
 def checkpoint_of(model):

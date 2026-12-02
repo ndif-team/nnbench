@@ -8,7 +8,7 @@ import contextlib
 from dataclasses import dataclass, field
 from importlib import metadata
 
-from isb.backends.base import Backend, prompts_of
+from isb.backends.base import Backend, config_layer_count, prompts_of
 from isb.jobs.worker import merge_requirements, options
 from isb.runs import EngineConfig, RunConfig
 
@@ -53,7 +53,7 @@ class InterpEngineBackend(Backend):
         engine.warmup()
         config = AutoConfig.from_pretrained(repo)
         model = EngineModel(engine, AutoTokenizer.from_pretrained(repo), config,
-                            config.num_hidden_layers)
+                            config_layer_count(config))
         # The engine wraps its runner's input preparation on the first capture, steer or attention
         # registration and keeps the wrapper (vllm_capture/_demux.py, `_ensure_patched`); one
         # untimed captured request puts every timed call, a plain one included, on the engine in

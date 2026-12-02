@@ -49,7 +49,9 @@ import uuid
 
 import torch
 
+from isb.backends.base import config_hidden_size, config_norm_eps, config_vocab_size
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
+from isb.methodologies.readout import _UNEMBED_KEYS
 from isb.methodologies.registry import Unsupported, cell
 from isb.data import locate
 
@@ -73,21 +75,36 @@ def _other_worker(model, needed, what):
                        f"engine carries one worker extension (HookLLM worker_name)")
 
 
-def _stored_weights(model):
+def _blocks_prefix(m) -> str:
+    """Decoder block attribute prefix on vLLM (`model.layers` or `language_model.model.layers`)."""
+    return m.for_backend("vllm").blocks_path
+
+
+def _stored_weights(model, m):
     """The checkpoint's final norm and unembedding in host memory as stored, read once."""
     if "host" not in model.weights:
         from huggingface_hub import snapshot_download
         from safetensors import safe_open
 
-        root = snapshot_download(model.repo, local_files_only=True)
+        root = model.repo if os.path.isdir(model.repo) else snapshot_download(
+            model.repo, local_files_only=True)
         index_path = os.path.join(root, "model.safetensors.index.json")
         if os.path.exists(index_path):                       # a sharded checkpoint
             index = json.load(open(index_path))["weight_map"]
         else:                                                # a single-file checkpoint
             with safe_open(os.path.join(root, "model.safetensors"), framework="pt") as f:
                 index = {name: "model.safetensors" for name in f.keys()}
-        names = {"norm": "model.norm.weight",
-                 "unembed": "lm_head.weight" if "lm_head.weight" in index else "model.embed_tokens.weight"}
+        v = m.for_backend("vllm")
+        norm_keys = (f"{m.norm_path}.weight", f"{v.norm_path}.weight",
+                     *(("model.language_model.norm.weight",) if m.family == "qwen3_5" else ()),
+                     *(("backbone.norm_f.weight",) if m.family == "nemotron" else ()))
+        norm_name = next((k for k in norm_keys if k in index), None)
+        if norm_name is None:
+            raise KeyError(f"{model.repo}: no final norm weight among {norm_keys}")
+        unembed_name = next((k for k in _UNEMBED_KEYS if k in index), None)
+        if unembed_name is None:
+            raise KeyError(f"{model.repo}: no unembedding weight among {_UNEMBED_KEYS}")
+        names = {"norm": norm_name, "unembed": unembed_name}
         weights = {}
         for key, name in names.items():
             with safe_open(os.path.join(root, index[name]), framework="pt") as f:
@@ -96,25 +113,31 @@ def _stored_weights(model):
     return model.weights["host"]
 
 
-def _weights(model, keep):
+def _weights(model, m, keep):
     """The final norm and unembedding on the GPU in fp32: kept for later calls when `keep` (the
     readout a timed call runs), else for this call only, so the GPU holds no weights that only check
     calls use."""
     if "gpu" in model.weights:
         return model.weights["gpu"]
-    weights = {key: w.to("cuda", torch.float32) for key, w in _stored_weights(model).items()}
+    stored = _stored_weights(model, m)
+    d_vocab = config_vocab_size(model.config)
+    norm = stored["norm"].to("cuda", torch.float32)
+    if m.norm_weight_offset:
+        norm = norm + m.norm_weight_offset
+    weights = {"norm": norm, "unembed": stored["unembed"][:d_vocab].to("cuda", torch.float32)}
     if keep:
         model.weights["gpu"] = weights
     return weights
 
 
-def _project(model, rows, keep, top=False):
+def _project(model, m, rows, keep, top=False):
     """Final RMSNorm, then the unembedding, on the GPU in fp32; the result on the host.
     rows: [n, d_model] -> [n, vocab], or with `top` the top-1 token ids [n, 1]. `keep` as
     `_weights`."""
-    w = _weights(model, keep)
+    w = _weights(model, m, keep)
     x = rows.to("cuda", torch.float32)
-    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + model.config.rms_norm_eps) * w["norm"]
+    eps = config_norm_eps(model.config)
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w["norm"]
     logits = x @ w["unembed"].T
     return (logits.argmax(-1, keepdim=True) if top else logits).cpu()
 
@@ -186,24 +209,26 @@ def _capture_mia(model, prompts, layers, mode, new_tokens):
     return outs, stats["hidden_states"]
 
 
-def _last_rows(model, prompts, layers):
+def _last_rows(model, m, prompts, layers):
     """Each listed layer's (0-based) last-token stream of every prompt: [len(layers), B, d_model]."""
     _, by_layer = _capture(model, prompts, layers, "last_token")
+    prefix = _blocks_prefix(m)
     rows = [row.reshape(-1) for i in layers
-            for row in _requests(by_layer[f"model.layers.{i}"], len(prompts))]
+            for row in _requests(by_layer[f"{prefix}.{i}"], len(prompts))]
     return torch.stack(rows).reshape(len(layers), len(prompts), -1)
 
 
-def _token_rows(model, prompts, layers):
+def _token_rows(model, m, prompts, layers):
     """Each listed layer's (0-based) stream at every token of every prompt: per layer, the
     prompts' `[n_tokens, d_model]` rows in prompt order. A prompt whose rows fall short of its
     token count was split over several forwards (a chunked prefill), whose first pass the RPC
     merge keeps alone (`hook_llm.py`, `generate`)."""
     outs, by_layer = _capture(model, prompts, layers, "all_tokens")
+    prefix = _blocks_prefix(m)
     counts = [len(out.prompt_token_ids) for out in outs]
     per_layer = []
     for i in layers:
-        rows = _requests(by_layer[f"model.layers.{i}"], len(prompts))
+        rows = _requests(by_layer[f"{prefix}.{i}"], len(prompts))
         if [row.shape[0] for row in rows] != counts:
             raise RuntimeError(f"layer {i} captured {[row.shape[0] for row in rows]} rows per "
                                f"prompt, expected the prompt lengths {counts}")
@@ -211,10 +236,10 @@ def _token_rows(model, prompts, layers):
     return per_layer
 
 
-def _final_logits(model, prompts):
+def _final_logits(model, m, prompts):
     """The check form of a next token: the stream after the last layer projected in fp32,
     `[B, vocab]`."""
-    return _project(model, _last_rows(model, prompts, [model.n_layers - 1])[0], keep=False)
+    return _project(model, m, _last_rows(model, m, prompts, [model.n_layers - 1])[0], keep=False)
 
 
 def _plain_tokens(model, prompts):
@@ -233,34 +258,34 @@ def _plain_tokens(model, prompts):
     return torch.tensor([list(out.outputs[0].token_ids) for out in outs])
 
 
-@cell("logit_lens", family="llama", backend="vllm_hook")
-def logit_lens(be, model, units, *, layers="all", check=False):
+@cell("logit_lens", family="*", backend="vllm_hook")
+def logit_lens(be, model, m, units, *, layers="all", check=False):
     """The final RMSNorm and unembedding applied in fp32 to the stream after each read layer at
     each prompt's last token (`_project`): each layer's top-1 token id `[n_layers, B, 1]` for a
     timed call, the logits `[n_layers, B, vocab]` for a check call."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
-    rows = _last_rows(model, units, idx)                                       # [n_layers, B, d]
-    logits = _project(model, rows.reshape(-1, rows.shape[-1]), keep=True, top=not check)
+    rows = _last_rows(model, m, units, idx)                                    # [n_layers, B, d]
+    logits = _project(model, m, rows.reshape(-1, rows.shape[-1]), keep=True, top=not check)
     return logits.reshape(len(idx), len(units), -1)
 
 
-@cell("steering", family="llama", backend="vllm_hook")
-def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
+@cell("steering", family="*", backend="vllm_hook")
+def steering(be, model, m, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
              scale_by="mean_norm", check=False):
     """At `alpha=0` nothing is written: a timed call is the plain request and returns each unit's
     greedy token, `[B, 1]` (`_plain_tokens`); a check call projects the stream captured after the
     last layer, `[B, vocab]` (`_final_logits`). Any other strength is unsupported in both calls."""
     if alpha == 0:
-        return _final_logits(model, units) if check else _plain_tokens(model, units)
+        return _final_logits(model, m, units) if check else _plain_tokens(model, units)
     if MIA:
         raise Unsupported(MIA_STEER)
     raise Unsupported(f"{LAST_ROW_STEER}; a strength from the stream's norm also needs a read, and "
                       f"{ONE_ENGINE}")
 
 
-@cell("gen_steering", family="llama", backend="vllm_hook")
-def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
+@cell("gen_steering", family="*", backend="vllm_hook")
+def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm"):
     if MIA:
         raise Unsupported(MIA_STEER)
@@ -268,8 +293,8 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
                       f"token, not every prompt position")
 
 
-@cell("gen_capture", family="llama", backend="vllm_hook")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True):
+@cell("gen_capture", family="*", backend="vllm_hook")
+def gen_capture(be, model, m, units, *, layer, new_tokens, export=True):
     """The stream after `layer` at each greedy decode step's newest position. In last-token mode the
     worker keeps the final prefill chunk's last row, then one row per decode forward, so each
     request yields `new_tokens` passes in step order; the requests' passes come back in prompt
@@ -297,7 +322,7 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
                           "decode passes are lost; disk storage and the AsyncLLM path keep them")
     layer = layer % model.n_layers
     _, by_layer = _capture(model, units, [layer], "last_token", new_tokens)
-    captured = by_layer[f"model.layers.{layer}"]
+    captured = by_layer[f"{_blocks_prefix(m)}.{layer}"]
     passes = captured.unbind(0) if isinstance(captured, torch.Tensor) else captured
     rows = torch.cat([p.reshape(-1, p.shape[-1]) for p in passes])
     if rows.shape[0] != len(units) * new_tokens:
@@ -306,14 +331,14 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
     return rows.reshape(len(units), new_tokens, -1).transpose(0, 1)             # [new_tokens, B, d]
 
 
-@cell("activation_patching", family="llama", backend="vllm_hook")
-def activation_patching(be, model, units, *, layer=6, patch=True, positions="all", check=False):
+@cell("activation_patching", family="*", backend="vllm_hook")
+def activation_patching(be, model, m, units, *, layer=6, patch=True, positions="all", check=False):
     """`patch=False` runs each pair's corrupt prompt unpatched: a timed call is the plain request
     and returns its greedy token, `[B, 1]` (`_plain_tokens`); a check call projects the stream
     captured after the last layer, `[B, vocab]` (`_final_logits`). A patch is unsupported."""
     if not patch:
         corrupt = [unit[1] for unit in units]
-        return _final_logits(model, corrupt) if check else _plain_tokens(model, corrupt)
+        return _final_logits(model, m, corrupt) if check else _plain_tokens(model, corrupt)
     if MIA:
         raise Unsupported("a patch writes a value read from another run: the steer worker adds one "
                           "vector from a file to the positions it steers (steering.vector_path), "
@@ -325,13 +350,13 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
                       f"but both values must be read first, and {ONE_ENGINE}")
 
 
-@cell("ablation", family="llama", backend="vllm_hook")
-def ablation(be, model, units, *, layer=6, target="mlp", check=False):
+@cell("ablation", family="*", backend="vllm_hook")
+def ablation(be, model, m, units, *, layer=6, target="mlp", check=False):
     """At `target="none"` nothing is zeroed: a timed call is the plain request and returns each
     unit's greedy token, `[B, 1]` (`_plain_tokens`); a check call projects the stream captured
     after the last layer, `[B, vocab]` (`_final_logits`). Any other target is unsupported."""
     if target == "none":
-        return _final_logits(model, units) if check else _plain_tokens(model, units)
+        return _final_logits(model, m, units) if check else _plain_tokens(model, units)
     raise Unsupported("the built-in workers hook decoder layers and attention modules for reads and "
                       "steer the residual by a fixed vector; none zeroes a submodule's output")
 
@@ -347,7 +372,7 @@ def _transport(model, transport, layers, dtype):
     if key in model.transports:
         return model.transports[key]
     if isinstance(transport, int):
-        maps = orthogonal(model.config.hidden_size, transport)
+        maps = orthogonal(config_hidden_size(model.config), transport)
     elif isinstance(transport, torch.Tensor):
         maps = transport
     else:
@@ -359,8 +384,8 @@ def _transport(model, transport, layers, dtype):
     return maps
 
 
-@cell("jacobian_lens", family="llama", backend="vllm_hook")
-def jacobian_lens(be, model, units, *, layers="all", position="last", transport=None):
+@cell("jacobian_lens", family="*", backend="vllm_hook")
+def jacobian_lens(be, model, m, units, *, layers="all", position="last", transport=None):
     """The J-lens readout `[n_layers, B, vocab]` on the host: the stream after each read layer at
     each prompt's readout position (`last_token` capture for the last token, `all_tokens` for any
     other), `J_l @ h` in the stream's dtype, then the checkpoint's final RMSNorm and unembedding in
@@ -369,20 +394,20 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     positions = [locate(model.tokenizer, unit, position) for unit in units]
     if all(pos == -1 for pos in positions):
-        rows = _last_rows(model, units, idx)                                     # [n_layers, B, d]
+        rows = _last_rows(model, m, units, idx)                                  # [n_layers, B, d]
     else:
         rows = torch.stack([torch.stack([prompt[pos] for prompt, pos in zip(per_prompt, positions)])
-                            for per_prompt in _token_rows(model, units, idx)])
+                            for per_prompt in _token_rows(model, m, units, idx)])
     x = rows.to("cuda")
     maps = _transport(model, transport, idx, x.dtype)
     if maps is not None:
         x = x @ maps.T if maps.dim() == 2 else x @ maps.transpose(1, 2)        # per layer: h @ J_l.T
-    logits = _project(model, x.reshape(-1, x.shape[-1]), keep=True)
+    logits = _project(model, m, x.reshape(-1, x.shape[-1]), keep=True)
     return logits.reshape(len(idx), len(units), -1)                            # [n_layers, B, vocab]
 
 
-@cell("activation_harvest", family="llama", backend="vllm_hook")
-def activation_harvest(be, model, units, *, layer=None, layers=None, export=True):
+@cell("activation_harvest", family="*", backend="vllm_hook")
+def activation_harvest(be, model, m, units, *, layer=None, layers=None, export=True):
     """The plugin's `all_tokens` capture of the stream after the layer, one `HookLLM.generate`
     for the whole batch, each prompt's rows concatenated in prompt order: `[tokens, d]`, or
     `[len(layers), tokens, d]` for `layers` (then `layer` is ignored). The engine's hs mode is
@@ -397,20 +422,20 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
         return torch.tensor([[out.outputs[0].token_ids[0]] for out in outs])      # [B, 1]
     n = model.n_layers
     read = [i % n for i in (layers if layers is not None else [layer])]
-    rows = torch.cat([row for per_prompt in _token_rows(model, units, read) for row in per_prompt])
+    rows = torch.cat([row for per_prompt in _token_rows(model, m, units, read) for row in per_prompt])
     return rows.reshape(len(read), -1, rows.shape[-1]) if layers is not None else rows
 
 
-@cell("residual_readout", family="llama", backend="vllm_hook")
-def residual_readout(be, model, units, *, layers):
+@cell("residual_readout", family="*", backend="vllm_hook")
+def residual_readout(be, model, m, units, *, layers):
     """The stream after each listed layer at each prompt's last token, the plugin's `last_token`
     capture: `[len(layers), B, d]` in the engine's dtype, on the host."""
     n = model.n_layers
-    return _last_rows(model, units, [i % n for i in layers])
+    return _last_rows(model, m, units, [i % n for i in layers])
 
 
-@cell("attention_pattern", family="llama", backend="vllm_hook")
-def attention_pattern(be, model, units, *, layers="all", check=False):
+@cell("attention_pattern", family="*", backend="vllm_hook")
+def attention_pattern(be, model, m, units, *, layers="all", check=False):
     """The last query's attention probabilities `[n_layers, B, n_heads, k_len]`: each request lists
     the read layers in `output_qk` (attention modules numbered from 0), and the `attn_tracker`
     analyzer rebuilds every head's probabilities over the prompt from the captured post-RoPE query
@@ -421,6 +446,8 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
 
     if model.worker != QK:
         raise _other_worker(model, QK, "Q/K capture")
+    if m.attn_name is None:
+        raise Unsupported(f"family {m.family!r} has no uniform within-block attention submodule")
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     llm = model.llm
@@ -438,7 +465,8 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
         weights = llm.analyzer.compute_attention_from_qk(probes=outs[0].probes)
     if len(weights) != len(units):
         raise RuntimeError(f"reconstructed {len(weights)} requests' attention, expected {len(units)}")
-    probs = [w[f"model.layers.{i}.self_attn.attn"]["attention"] for i in idx for w in weights]
+    prefix, attn_name = _blocks_prefix(m), m.attn_name
+    probs = [w[f"{prefix}.{i}.{attn_name}.attn"]["attention"] for i in idx for w in weights]
     if check:
         probs = [torch.log(p.clamp_min(torch.finfo(p.dtype).tiny)) for p in probs]
     return torch.stack(probs).reshape(len(idx), len(units), *probs[0].shape)
@@ -448,7 +476,7 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
 # `AsyncHook.capture`.
 for _workload, _fn in (("logit_lens", logit_lens), ("steering", steering),
                        ("gen_steering", gen_steering), ("gen_capture", gen_capture)):
-    cell(_workload, family="llama", backend="vllm_hook_async")(_fn)
+    cell(_workload, family="*", backend="vllm_hook_async")(_fn)
 
 
 @cell("gen_patching", family="*", backend="vllm_hook")

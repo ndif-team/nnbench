@@ -60,6 +60,9 @@ class Family:
     # present). The registry binds the engine view via `for_backend`, so cells never see this.
     vllm_prefix: str = ""
     mixer: bool = False         # one op per block (`block.mixer`), ablated as a whole
+    # RMSNorm weight offset: 0.0 for standard RMSNorm (`norm(x) * weight`), 1.0 for zero-centered
+    # RMSNorm (`norm(x) * (1.0 + weight)`, e.g. Qwen3.5 / Gemma).
+    norm_weight_offset: float = 0.0
 
     @property
     def components(self) -> frozenset:
@@ -99,7 +102,7 @@ FAMILIES = {
     # per layer_types, so there is no uniform attn submodule name.
     "qwen3_5": Family("qwen3_5", "model.layers", "model.norm",
                       residual_denotation=_FUSED_ON_VLLM, attn_name=None,
-                      vllm_prefix="language_model"),
+                      vllm_prefix="language_model", norm_weight_offset=1.0),
 }
 
 
@@ -163,5 +166,5 @@ MODELS = {m.key: m for m in (
     Model("nemotron3-nano-4b", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16", "nemotron", 42,
           vllm_kwargs=_NEMOTRON_VLLM),
     Model("nemotron3-nano-30b", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "nemotron", 52,
-          vllm_kwargs=_NEMOTRON_VLLM),
+          vllm_kwargs={**_NEMOTRON_VLLM, "max_model_len": 4096}),
 )}

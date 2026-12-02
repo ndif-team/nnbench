@@ -9,7 +9,7 @@ source.py, `boot_vllm`). The shared worker drives the cells in cells.py through 
 from dataclasses import dataclass, field
 from importlib import metadata
 
-from isb.backends.base import Backend, prompts_of
+from isb.backends.base import Backend, config_layer_count, prompts_of
 from isb.jobs.session import resolve_transformer_lens_options
 from isb.jobs.worker import merge_requirements, options
 from isb.runs import EngineConfig, RunConfig
@@ -43,7 +43,7 @@ class TransformerLensBackend(Backend):
         bridge = RemoteBridge.boot_vllm(repo, dtype=getattr(torch, self.dtype), **self.engine_options)
         config = AutoConfig.from_pretrained(repo)
         return BridgeModel(bridge, AutoTokenizer.from_pretrained(repo), config,
-                           config.num_hidden_layers)
+                           config_layer_count(config))
 
     def plain(self, model, units, *, new_tokens=1):
         """One forward per prompt (the compiled driver takes one prompt per call), or one forward

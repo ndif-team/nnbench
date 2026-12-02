@@ -12,6 +12,7 @@ services:
       PYTHONPATH: /workspace
       PYTHONDONTWRITEBYTECODE: "1"
       USER: isb
+      HOME: /tmp
       XDG_CACHE_HOME: /tmp/cache
       TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor
       TRITON_CACHE_DIR: /tmp/triton

@@ -123,6 +123,8 @@ def tensor_check(expected, actual, case):
 
 def tensors_match(timed, checked):
     """A raw tensor read's timed output against its fp32 check output under cosine + relative L2."""
+    if hasattr(timed, "materialize"):
+        timed = timed.materialize()
     metrics = compare_tensors(checked, timed.float())
     return is_tensor_equivalent(metrics), metrics
 

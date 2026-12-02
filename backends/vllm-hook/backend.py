@@ -30,7 +30,7 @@ import tempfile
 from dataclasses import dataclass, field
 from importlib import metadata
 
-from isb.backends.base import Backend, prompts_of
+from isb.backends.base import Backend, config_attention_heads, config_layer_count, prompts_of
 from isb.jobs.worker import merge_requirements, options
 from isb.runs import EngineConfig, RunConfig
 
@@ -140,6 +140,7 @@ class VLLMHookBackend(Backend):
         else:
             from vllm_hook_plugins import HookLLM
         config = AutoConfig.from_pretrained(repo)
+        n_layers = config_layer_count(config)
         config_file = None
         if self.worker == QK:
             # A model config in the form of model_configs/attention_tracker/*.json: every (layer,
@@ -147,8 +148,8 @@ class VLLMHookBackend(Backend):
             # head (attention_tracker_analyzer.compute_attention_from_qk), and the query captured
             # at the last token only (hookq_mode, probe_hookqk_worker.qkv_hook).
             config_file = os.path.join(self.hook_dir, "attention.json")
-            heads = [[layer, head] for layer in range(config.num_hidden_layers)
-                     for head in range(config.num_attention_heads)]
+            n_heads = config_attention_heads(config)
+            heads = [[layer, head] for layer in range(n_layers) for head in range(n_heads)]
             with open(config_file, "w") as f:
                 json.dump({"params": {"important_heads": heads},
                            "hookq": {"hookq_mode": "last_token"}}, f)
@@ -158,7 +159,7 @@ class VLLMHookBackend(Backend):
                       enforce_eager=self.enforce_eager, **self.engine_options)
         if not MIA:                     # on MIA each request names its own mode (cells.py)
             llm._hs_mode = "last_token"     # load_config sets it from hidden_states.mode
-        return _with_hooks(HookModel(llm, llm.tokenizer, config, config.num_hidden_layers, repo,
+        return _with_hooks(HookModel(llm, llm.tokenizer, config, n_layers, repo,
                                      self.hook_dir, save_to_disk=self.storage != "rpc",
                                      worker=self.worker))
 
@@ -310,7 +311,7 @@ class VLLMHookAsyncBackend(VLLMHookBackend):
         # The clients' own tokenizer: the engine's renderer tokenizes with its instance, and a
         # fast tokenizer raises "Already borrowed" under concurrent calls.
         return _with_hooks(HookModel(llm, AutoTokenizer.from_pretrained(repo), config,
-                                     config.num_hidden_layers, repo, self.hook_dir,
+                                     config_layer_count(config), repo, self.hook_dir,
                                      save_to_disk=llm.save_to_disk, worker=self.worker,
                                      finished_runs=llm.finished_runs))
 

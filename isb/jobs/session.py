@@ -73,6 +73,8 @@ def spec_taps(spec):
         return _layer_outputs(blocks, [p["layer"] for p in params if "layer" in p], n)
     if spec.methodology == "ablation":
         sub = {"mlp": m.mlp_name, "attn": m.attn_name}
+        if m.mixer:
+            sub["mixer"] = "mixer"
         return sorted({f"{blocks}.{p['layer']}.{sub[p['target']]}.output"
                        for p in params if sub.get(p["target"])})
     return []

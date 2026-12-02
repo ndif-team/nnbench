@@ -12,7 +12,7 @@ import contextlib
 from dataclasses import dataclass, field
 from importlib import metadata
 
-from isb.backends.base import Backend, prompts_of
+from isb.backends.base import Backend, config_layer_count, prompts_of
 from isb.jobs.worker import merge_requirements, options
 from isb.runs import EngineConfig, RunConfig
 
@@ -55,7 +55,8 @@ def _with_hooks(model):
 class VLLMLensBackend(Backend):
     name = "vllm_lens"
 
-    def __init__(self, **engine_options):
+    def __init__(self, *, head_weight: str = "lm_head.weight", **engine_options):
+        self.head_weight = head_weight
         self.engine_options = engine_options
 
     def load(self, repo: str):
@@ -68,9 +69,9 @@ class VLLMLensBackend(Backend):
             # ctx.get_parameter all-gathers a vocab-sharded lm_head on every call unless it was
             # prefetched (_helpers/types.py, HookContext.get_parameter); the logit-lens and
             # jacobian-lens examples prefetch it once before generating.
-            llm.prefetch_params(["lm_head.weight"])
+            llm.prefetch_params([self.head_weight])
         config = AutoConfig.from_pretrained(repo)
-        return _with_hooks(LensModel(llm, llm.get_tokenizer(), config, config.num_hidden_layers,
+        return _with_hooks(LensModel(llm, llm.get_tokenizer(), config, config_layer_count(config),
                                      llm.llm_engine.model_config.dtype))
 
     def plain(self, model, units, *, new_tokens=1):
@@ -173,9 +174,9 @@ class _AsyncLLMEngine:
     # Several client threads may submit at once: AsyncLLM is a serving engine.
     concurrent_requests = True
 
-    def __init__(self, **engine_options):
+    def __init__(self, *, head_weight: str = "lm_head.weight", **engine_options):
         # Stats logging is off unless a config asks for it, as `vllm.LLM` and vllm-plain set it.
-        super().__init__(**{"disable_log_stats": True, **engine_options})
+        super().__init__(head_weight=head_weight, **{"disable_log_stats": True, **engine_options})
         self._loop = None
         self._loop_thread = None         # set while a concurrent session runs the loop
 
@@ -194,11 +195,11 @@ class _AsyncLLMEngine:
         if self.engine_options.get("tensor_parallel_size", 1) > 1:
             # The RPC `LLM.prefetch_params` sends (`_activations_plugin.py`,
             # `_llm_prefetch_params`); AsyncLLM has no such method.
-            self._gather([engine.collective_rpc("prefetch_parameters", args=(["lm_head.weight"],))])
+            self._gather([engine.collective_rpc("prefetch_parameters", args=([self.head_weight],))])
         config = AutoConfig.from_pretrained(repo)
         return _with_hooks(LensModel(AsyncRequests(engine, self._gather),
                                      SerialTokenizer(AutoTokenizer.from_pretrained(repo)), config,
-                                     config.num_hidden_layers, engine.model_config.dtype))
+                                     config_layer_count(config), engine.model_config.dtype))
 
     def _gather(self, coros):
         """Run the coroutines together on the one persistent loop (a fresh loop per call would close
@@ -274,7 +275,10 @@ class VLLMLensOptAsyncBackend(_AsyncLLMEngine, VLLMLensOptBackend):
 
 
 def create_backend(spec):
+    from isb.models import FAMILIES
+
     params = merge_requirements(spec.vllm_kwargs, options())
+    head_weight = f"{FAMILIES[spec.family].for_backend('vllm').head_path}.weight"
     mode = params.pop("mode", "default")
     if mode not in ("default", "opt"):
         raise ValueError(f"mode must be default or opt, not {mode!r}")
@@ -284,7 +288,7 @@ def create_backend(spec):
         from . import cells_opt  # noqa: F401  (registers the vllm_lens_opt cells)
     cls = {("default", False): VLLMLensBackend, ("opt", False): VLLMLensOptBackend,
            ("default", True): VLLMLensAsyncBackend, ("opt", True): VLLMLensOptAsyncBackend}
-    backend = cls[mode, async_llm](**params)
+    backend = cls[mode, async_llm](head_weight=head_weight, **params)
     name = "vllm-lens-opt" if mode == "opt" else "vllm-lens"
     run = RunConfig(EngineConfig("vllm", mode=f"{name}-async" if async_llm else name, params={
         **backend.engine_options, "enforce_eager": True,

@@ -24,17 +24,18 @@ import sys
 
 import cloudpickle
 import torch
-import torch.nn.functional as F
 
+from isb.backends.base import config_hidden_size, config_vocab_size
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.data import locate
 
 from .backend import clear_persistent_hooks
 from .cells import (
-    _autograd_unsupported, _generated_tokens, _in_order, _logits, _read_last, _rows, _steer_args,
-    _steps, activation_harvest, activation_patching, attention_pattern, das, gen_patching,
-    gen_steering as _gen_steering_base, steering as _steering_base,
+    _attr, _autograd_unsupported, _generated_tokens, _in_order, _logits, _read_last, _rows,
+    _steer_args, _steps, _unembed, _view_paths, activation_harvest, activation_patching,
+    attention_pattern, das, gen_patching, gen_steering as _gen_steering_base,
+    steering as _steering_base,
 )
 
 # The hook closures travel to the engine-core process by value; this module is not on its path.
@@ -49,11 +50,6 @@ def _rank0():
     from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
 
     return get_tensor_model_parallel_rank() == 0
-
-
-def _unembed(ctx, x):
-    """Logits of the rows `x`: final norm, then the unembedding, in the engine's dtype on the GPU."""
-    return F.linear(ctx.model.model.norm(x), ctx.get_parameter("lm_head.weight"))
 
 
 def _can_persist(model) -> bool:
@@ -132,8 +128,8 @@ def _hooks_request(model, prompts, hooks, *, read_index):
     return [out.hook_results[str(read_index)] for out in outs]
 
 
-@cell("logit_lens", family="llama", backend="vllm_lens_opt")
-def logit_lens(be, model, units, *, layers="all", check=False):
+@cell("logit_lens", family="*", backend="vllm_lens_opt")
+def logit_lens(be, model, m, units, *, layers="all", check=False):
     """The logit lens with one unembedding pass per request: each layer's top-1 token id
     `[n_layers, B, 1]` for a timed call (via persistent hooks on `vllm.LLM`), the logits
     `[n_layers, B, vocab]` in fp32 for an untimed check call (fetched per request so large batches
@@ -142,6 +138,7 @@ def logit_lens(be, model, units, *, layers="all", check=False):
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     hooked = sorted(set(idx))
     last = hooked[-1]
+    norm_path, head_weight = _view_paths(m)
 
     def lens(ctx, h):
         if not _rank0():
@@ -149,13 +146,13 @@ def logit_lens(be, model, units, *, layers="all", check=False):
         ctx.saved.setdefault("_rows", []).append(h[-1:])      # a fresh clone per layer, on GPU
         if ctx.layer_idx == last:
             stacked = torch.cat(ctx.saved.pop("_rows"))
-            logits = _unembed(ctx, stacked)
+            logits = _unembed(ctx, stacked, norm_path, head_weight)
             ctx.saved["lens"] = (logits.float() if check else logits.argmax(-1, keepdim=True)).cpu()
 
     if _can_persist(model) and not check:
         from vllm_lens import Hook
 
-        key = ("logit_lens", tuple(hooked))
+        key = ("logit_lens", m.family, tuple(hooked))
         saved = _persistent_read(model, units, key,
                                  lambda: [Hook(fn=lens, layer_indices=hooked)])
     else:
@@ -172,7 +169,7 @@ def _transport(model, transport, layers):
     if key in model.transports:
         return model.transports[key]
     if isinstance(transport, int):
-        maps = orthogonal(model.config.hidden_size, transport)
+        maps = orthogonal(config_hidden_size(model.config), transport)
     elif isinstance(transport, torch.Tensor):
         maps = transport
     else:
@@ -184,7 +181,7 @@ def _transport(model, transport, layers):
     return maps
 
 
-def _jlens_opt_fn(maps, last, pos, check):
+def _jlens_opt_fn(maps, last, pos, check, norm_path: str, head_weight: str):
     """Stacked J-lens closure keeping `maps` cached on the worker GPU (`on_device`) across calls."""
     on_device = []
 
@@ -201,13 +198,13 @@ def _jlens_opt_fn(maps, last, pos, check):
                 x = x @ J.T if J.dim() == 2 else torch.bmm(J, x.unsqueeze(-1)).squeeze(-1)
             if check and "lens" in ctx.saved:     # a chunked prefill reached the last layer twice
                 ctx.saved["chunked"] = True
-            ctx.saved["lens"] = _unembed(ctx, x).cpu()
+            ctx.saved["lens"] = _unembed(ctx, x, norm_path, head_weight).cpu()
 
     return lens
 
 
-@cell("jacobian_lens", family="llama", backend="vllm_lens_opt")
-def jacobian_lens(be, model, units, *, layers="all", position="last", transport=None,
+@cell("jacobian_lens", family="*", backend="vllm_lens_opt")
+def jacobian_lens(be, model, m, units, *, layers="all", position="last", transport=None,
                   check=False):
     """Stacked J-lens readout: deduplicates closures by resolved position, caches `maps` on the
     worker GPU (`on_device`), and uses persistent hooks on offline `vllm.LLM` when all prompts
@@ -217,20 +214,23 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     hooked = sorted(set(idx))
     maps = _transport(model, transport, hooked)
     last = hooked[-1]
+    norm_path, head_weight = _view_paths(m)
     positions = [locate(model.tokenizer, unit, position) for unit in units]
     unique_pos = set(positions)
-    est_bytes = len(units) * len(hooked) * int(model.config.vocab_size) * 4
+    est_bytes = len(units) * len(hooked) * int(config_vocab_size(model.config)) * 4
     if (_can_persist(model) and not check and len(unique_pos) == 1
             and isinstance(transport, (type(None), int, str)) and est_bytes < (1 << 30)):
         from vllm_lens import Hook
 
         pos0 = positions[0]
-        key = ("jacobian_lens", tuple(hooked), pos0, transport)
+        key = ("jacobian_lens", m.family, tuple(hooked), pos0, transport)
         saved = _persistent_read(
             model, units, key,
-            lambda: [Hook(fn=_jlens_opt_fn(maps, last, pos0, False), layer_indices=hooked)])
+            lambda: [Hook(fn=_jlens_opt_fn(maps, last, pos0, False, norm_path, head_weight),
+                          layer_indices=hooked)])
     else:
-        by_pos = {pos: _jlens_opt_fn(maps, last, pos, check) for pos in unique_pos}
+        by_pos = {pos: _jlens_opt_fn(maps, last, pos, check, norm_path, head_weight)
+                  for pos in unique_pos}
         saved = _hooked(model, units, [by_pos[pos] for pos in positions], hooked)
     if check and any(s.get("chunked") for s in saved):
         raise RuntimeError("a prefill was chunked; the readout position is not in one forward")
@@ -238,10 +238,37 @@ def jacobian_lens(be, model, units, *, layers="all", position="last", transport=
     return _in_order(stacked, hooked, idx)                                      # [n_layers, B, vocab]
 
 
-def _ablation_hooks(layer, last, target):
+def _ablation_hooks(m, layer, last, target):
     from vllm_lens import Hook
 
+    if target == "none":
+        return []
+    view = m.for_backend("vllm")
+    if target == "mixer":
+        if not view.mixer:
+            raise ValueError(f"family {m.family!r} has no single-op 'mixer' block")
+        if layer == 0:
+            raise Unsupported("the stream before layer 0 is not a decoder-layer output")
+
+        def drop_mixer(ctx, h):
+            # NemotronH blocks compute `(hidden, residual) = norm(h, r)` -> `(mixer(hidden), residual)`,
+            # so zeroing `mixer` makes the summed output equal to the incoming residual `before`.
+            if ctx.layer_idx == layer - 1:
+                ctx.saved["_before"] = h
+                return None
+            return ctx.saved.pop("_before")
+
+        return [Hook(fn=drop_mixer, layer_indices=[layer - 1, layer])]
     if target == "mlp":
+        if view.mlp_name is None:
+            raise ValueError(f"family {m.family!r} has no within-block 'mlp' submodule")
+        if view.family == "qwen3_5":
+            raise Unsupported(
+                "vLLM-Lens pre-hooks (_worker_ext.py, _make_pre_hook) index positional args[1], "
+                "whereas vLLM's Qwen3_5Model.forward calls decoder layers with keyword arguments "
+                "(args == ()), so pre-hooks raise IndexError and are skipped; post-hooks cannot "
+                "isolate mlp without re-running stateful linear/full attention"
+            )
         if layer + 1 > last:
             raise Unsupported("zeroing the last layer's MLP needs a pre-hook on the layer after it")
 
@@ -250,44 +277,47 @@ def _ablation_hooks(layer, last, target):
 
         return [Hook(fn=zero_mlp, layer_indices=[layer + 1], pre=True)]
     if target == "attn":
+        if view.attn_name is None:
+            raise ValueError(f"family {m.family!r} has no uniform within-block 'attn' submodule")
         if layer == 0:
             raise Unsupported("the stream before layer 0 is not a decoder-layer output")
+        blocks_path, mlp_name = view.blocks_path, view.mlp_name
 
         def drop_attn(ctx, h):
             if ctx.layer_idx == layer - 1:
                 ctx.saved["_before"] = h                 # the stream entering `layer`
                 return None
             before = ctx.saved.pop("_before")
-            block = ctx.model.model.layers[layer]
-            return before + block.mlp(block.post_attention_layernorm(before))
+            block = _attr(ctx.model, blocks_path)[layer]
+            return before + getattr(block, mlp_name)(block.post_attention_layernorm(before))
 
         return [Hook(fn=drop_attn, layer_indices=[layer - 1, layer])]
-    if target != "none":
-        raise ValueError(f"unknown ablation target {target!r}")
-    return []
+    raise ValueError(f"unknown ablation target {target!r}")
 
 
-@cell("ablation", family="llama", backend="vllm_lens_opt")
-def ablation(be, model, units, *, layer=6, target="mlp", check=False):
+@cell("ablation", family="*", backend="vllm_lens_opt")
+def ablation(be, model, m, units, *, layer=6, target="mlp", check=False):
     """Zero `target` at `layer` through hooks (`target="none"`: none). On offline `vllm.LLM` a
     timed call registers the ablation hook persistently so timed batches run with zero per-call RPCs."""
     from vllm_lens import Hook
 
     layer = layer % model.n_layers
     last = model.n_layers - 1
-    hooks = _ablation_hooks(layer, last, target)
+    hooks = _ablation_hooks(m, layer, last, target)
     if not check:
         if not hooks:
             return _generated_tokens(model, units)                                  # [B, 1]
         if _can_persist(model):
-            return _persistent_write(model, units, ("ablation", layer, target), lambda: hooks)
+            return _persistent_write(model, units, ("ablation", m.family, layer, target),
+                                     lambda: hooks)
         return _generated_tokens(model, units, {"apply_hooks": hooks})              # [B, 1]
-    readout = Hook(fn=_read_last(last), layer_indices=[last])
+    norm_path, head_weight = _view_paths(m)
+    readout = Hook(fn=_read_last(last, norm_path, head_weight), layer_indices=[last])
     return _logits(_hooks_request(model, units, [*hooks, readout], read_index=len(hooks)))
 
 
-@cell("steering", family="llama", backend="vllm_lens_opt")
-def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
+@cell("steering", family="*", backend="vllm_lens_opt")
+def steering(be, model, m, units, *, layer=8, layers=None, target=" Rome", alpha=6.0,
              scale_by="mean_norm", check=False):
     """`cells.py`'s steering, using persistent hooks on offline `vllm.LLM` when `scale_by="mean_norm"`
     requires a `Hook` (while `token_norm` and `calibrated_mean_norm` use `SteeringVector`)."""
@@ -296,28 +326,28 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
     if alpha != 0 and last in steered:
         raise ValueError(f"steer layers {steered} include the read-out layer; pick layers < {last}")
     if not (_can_persist(model) and alpha != 0 and not check):
-        return _steering_base(be, model, units, layer=layer, layers=layers, target=target,
+        return _steering_base(be, model, m, units, layer=layer, layers=layers, target=target,
                               alpha=alpha, scale_by=scale_by, check=check)
-    steer = _steer_args(be, model, units, steered, target, alpha, scale_by)
+    steer = _steer_args(be, model, m, units, steered, target, alpha, scale_by)
     if "apply_hooks" not in steer:
-        return _steering_base(be, model, units, layer=layer, layers=layers, target=target,
+        return _steering_base(be, model, m, units, layer=layer, layers=layers, target=target,
                               alpha=alpha, scale_by=scale_by, check=check)
-    key = ("steering_mean_norm", target, tuple(steered), alpha)
+    key = ("steering_mean_norm", m.family, target, tuple(steered), alpha)
     return _persistent_write(model, units, key, lambda: steer["apply_hooks"])
 
 
-@cell("gen_steering", family="llama", backend="vllm_lens_opt")
-def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
+@cell("gen_steering", family="*", backend="vllm_lens_opt")
+def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm", check=False):
     """`cells.py`'s decode steering, using persistent hooks on offline `vllm.LLM` when
     `scale_by="mean_norm"`."""
     layer = layer % model.n_layers
     scale = "token_norm" if scale_by == "token_norm" else "mean_norm"
     if not (_can_persist(model) and alpha != 0 and scale == "mean_norm" and not check):
-        return _gen_steering_base(be, model, units, layer=layer, target=target, alpha=alpha,
+        return _gen_steering_base(be, model, m, units, layer=layer, target=target, alpha=alpha,
                                   new_tokens=new_tokens, scale_by=scale_by, check=check)
-    steer = _steer_args(be, model, units, [layer], target, alpha, scale)
-    key = ("gen_steering_mean_norm", target, layer, alpha)
+    steer = _steer_args(be, model, m, units, [layer], target, alpha, scale)
+    key = ("gen_steering_mean_norm", m.family, target, layer, alpha)
     tokens = _persistent_write(model, units, key, lambda: steer["apply_hooks"],
                                new_tokens=new_tokens)
     return tokens.t().unsqueeze(-1)
@@ -334,8 +364,8 @@ def _last_row_stack(last):
     return read
 
 
-@cell("residual_readout", family="llama", backend="vllm_lens_opt")
-def residual_readout(be, model, units, *, layers):
+@cell("residual_readout", family="*", backend="vllm_lens_opt")
+def residual_readout(be, model, m, units, *, layers):
     """Last-token residual readout at `layers`, using persistent hooks on offline `vllm.LLM`."""
     n = model.n_layers
     read = [i % n for i in layers]
@@ -344,7 +374,7 @@ def residual_readout(be, model, units, *, layers):
     if _can_persist(model):
         from vllm_lens import Hook
 
-        key = ("residual_readout", tuple(hooked))
+        key = ("residual_readout", m.family, tuple(hooked))
         saved = _persistent_read(model, units, key,
                                  lambda: [Hook(fn=_last_row_stack(last), layer_indices=hooked)])
     else:
@@ -353,8 +383,8 @@ def residual_readout(be, model, units, *, layers):
     return _in_order(stacked, hooked, read)                                     # [len(layers), B, d]
 
 
-@cell("gen_capture", family="llama", backend="vllm_lens_opt")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False):
+@cell("gen_capture", family="*", backend="vllm_lens_opt")
+def gen_capture(be, model, m, units, *, layer, new_tokens, export=True, check=False):
     """Per-step residual capture over a greedy decode: keeps only `h[-1:].cpu()` and the running
     token count `seen` per forward, then selects `[prompt_len .. prompt_len + new_tokens - 1]` so
     neither intermediate prefill chunks nor post-EOS steps shift the decode rows, while avoiding
@@ -392,10 +422,10 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False
     return torch.stack(rows, dim=1)                                             # [new_tokens, B, d]
 
 
-cell("activation_patching", family="llama", backend="vllm_lens_opt")(activation_patching)
-cell("gen_patching", family="llama", backend="vllm_lens_opt")(gen_patching)
-cell("attention_pattern", family="llama", backend="vllm_lens_opt")(attention_pattern)
-cell("activation_harvest", family="llama", backend="vllm_lens_opt")(activation_harvest)
+cell("activation_patching", family="*", backend="vllm_lens_opt")(activation_patching)
+cell("gen_patching", family="*", backend="vllm_lens_opt")(gen_patching)
+cell("attention_pattern", family="*", backend="vllm_lens_opt")(attention_pattern)
+cell("activation_harvest", family="*", backend="vllm_lens_opt")(activation_harvest)
 cell("das", family="*", backend="vllm_lens_opt")(das)
 cell("attribution_patching", family="*", backend="vllm_lens_opt")(_autograd_unsupported)
 cell("jacobian_collect", family="*", backend="vllm_lens_opt")(_autograd_unsupported)
