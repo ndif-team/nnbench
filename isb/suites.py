@@ -302,7 +302,8 @@ SUITES = {s.name: s for s in (
       for size, model, tp, hf, dmi in (
           ("8b", "llama3.1-8b", "", "", _dmi_with_floor("")),
           ("70b", "llama3.1-70b", "/tp4", "/tp4", _dmi_with_floor("/tp4")),
-          ("405b", "llama3.1-405b-fp8", "/tp8", "/tp8", ()))),
+          # the 405B FP8 checkpoint on HF needs the compressed-tensors TP config (hf_ct_fp8_tp.py)
+          ("405b", "llama3.1-405b-fp8", "/tp8", "/fp8/tp8", ()))),
     # EQ1 online open-loop Poisson serving on Llama-3.1-70B over four GPUs (Fig. 6 row 2), the
     # AsyncLLM configs, at the _GEN_RATES / _READ_RATES loads. Correctness is scored in
     # somna-eq1-offline-70b, so there is no reference. activation_harvest has no single-unit regime

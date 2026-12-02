@@ -7,6 +7,8 @@ ARG ACCELERATE_VERSION=1.15.0
 ARG CLICK_VERSION=8.3.1
 # base-image packages to remove before the check, when a pin above conflicts with them
 ARG REMOVE_PACKAGES=none
+# extra pip requirements an image needs beyond the pins above (none for most images)
+ARG EXTRA_PACKAGES=none
 RUN apt-get update && apt-get install -y --no-install-recommends git gcc python3-dev
 # HF model loading uses device_map, which requires Accelerate independently of nnsight core.
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
@@ -18,4 +20,6 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir \
     && mkdir -p /models /outputs \
     && chmod 0777 /models /outputs
 RUN if [ "${REMOVE_PACKAGES}" != none ]; then python3 -m pip uninstall --break-system-packages -y ${REMOVE_PACKAGES}; fi
+RUN if [ "${EXTRA_PACKAGES}" != none ]; then \
+      python3 -m pip install --break-system-packages --no-cache-dir ${EXTRA_PACKAGES}; fi
 RUN python3 -m pip check
