@@ -101,11 +101,13 @@ def residual_readout(be, model, units, *, layers):
 
 
 @cell("activation_harvest", family="llama", backend="nnsight_opt")
-def activation_harvest(be, model, units, *, layer=None, export=True, residual=None, layers=None):
+def activation_harvest(be, model, units, *, layer=None, export=True, residual=None, layers=None,
+                       check=False):
     """The fused stream after each read layer at every prompt token, `[tokens, d]` or
-    `[n_layers, tokens, d]` in the engine's dtype. With the export store (`export_dir`) the edit
-    exports each read (`Envoy.export`) and the call flushes the store before it returns: an
-    `Exported` result, read back after the timer. Without it the rows return in the reply."""
+    `[n_layers, tokens, d]` in the engine's dtype. With the export store (`export_dir`) a timed
+    call's edit exports each read (`Envoy.export`) and the call flushes the store before it
+    returns: an `Exported` result, read back after the timer. A check call, or a call without the
+    store, returns the rows in the reply, a check call's single layer in fp32."""
     import nnsight
 
     from isb.methodologies.activation_harvest import _layers, exported_rows
@@ -119,8 +121,9 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
     blocks = model.model.layers
     n = len(blocks)
     idx = None if read is None else tuple(i % n for i in read)
-    key = ("activation_harvest", layer, idx)
-    if be.export_dir is not None:
+    exporting = be.export_dir is not None and not check
+    key = ("activation_harvest", layer, idx, exporting)
+    if exporting:
         if not _ensure(be, key):
             with model.edit(name=EDIT) as (tracer, edit):
                 if idx is None:
@@ -148,7 +151,8 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units)
     if idx is None:
-        return torch.cat([s["acts"] for s in saves], dim=0)
+        rows = torch.cat([s["acts"] for s in saves], dim=0)
+        return rows.float() if check else rows
     return torch.cat([s["acts"] for s in saves], dim=1)
 
 
@@ -370,15 +374,20 @@ def activation_patching(be, model, units, *, layer=6, patch=True, positions="all
             for i, prompt in enumerate(clean_prompts):
                 with tracer.invoke(prompt):
                     out = block.output
-                    clean[i] = (out[0] + out[1]).clone()         # the clean stream, bf16
+                    # the clean stream, bf16, in host memory: a saved device tensor reaches the
+                    # client on its cuda:0 from every rank
+                    clean[i] = (out[0] + out[1]).cpu()
     with model.trace(**sampling) as tracer:
         rows = [None] * n
         rows = rows.save()
         for i, prompt in enumerate(corrupt_prompts):
+            # bound outside the invoke: an invoke ships the names its body reads, so reading
+            # `clean[i]` inside would send every request the whole list
+            clean_i = clean[i]
             with tracer.invoke(prompt):
                 if patch:
                     out = block.output
-                    value = clean[i].to(out[0].device, out[0].dtype)
+                    value = clean_i.to(out[0].device, out[0].dtype)
                     if positions == "last":
                         out[0][-1:] = value[-1:] - out[1][-1:]
                     else:

@@ -357,8 +357,8 @@ SUITES = {s.name: s for s in (
     # EQ3 expert parallelism on Qwen3.5-35B-A3B (inline check): the same rows with the routed
     # experts split over two, four and eight GPUs (enable_expert_parallel), scored for equivalence
     # against two. The top-1 routed expert's activation is the row EP moves between ranks. The
-    # paper's opt cells are registered for Llama only, so its taps configs record Unsupported on
-    # this hybrid family and the trace configs carry the check.
+    # paper's opt cells are registered for Llama only, so only its trace configs run this hybrid
+    # family.
     Suite("somna-eq3-ep",
           entries=(Entry(("logit_lens", "gen_steering", "conditional_gen_monitor"),
                          ("qwen3.5-35b-a3b",), size=32,
@@ -367,8 +367,7 @@ SUITES = {s.name: s for s in (
                          labels=("top-1 routed expert activation, last token",))),
           backends=("nnsight-vllm/paper/ep2",
                     *(f"vllm-plain/0-33-0/ep{n}" for n in (2, 4, 8)),
-                    *(f"nnsight-vllm/paper/ep{n}" for n in (4, 8)),
-                    *(f"nnsight-vllm/paper/opt/taps/ep{n}" for n in (2, 4, 8))),
+                    *(f"nnsight-vllm/paper/ep{n}" for n in (4, 8))),
           reference="nnsight-vllm/paper/ep2", comparison="equivalence", timeout=7200),
     # EQ3 pipeline parallelism on Llama-3.1-70B (Fig. 8, PP=2 x TP=4 and PP=4 x TP=2): stage-local
     # decode steering, every-layer harvesting, and the monitor's cross-stage (layer 10 -> 50) and

@@ -11,9 +11,10 @@ images:
   0-8-2: {VLLM_IMAGE: vllm/vllm-openai:v0.27.1, NNSIGHT_REF: b0f3b648722455ef406334b0849f79639c352ece}
   # the development commit on vLLM 0.28.0
   0-28-0: {VLLM_IMAGE: vllm/vllm-openai:v0.28.0}
-  # the SOMNA paper branch (khaiwang/nnsight `paper`, which requires vllm>=0.33,<0.34)
+  # the SOMNA paper branch (khaiwang/nnsight `paper`, which requires vllm>=0.33,<0.34) with the
+  # quantized meta-tree fix on top (branch `paper-eval-fixes`)
   paper: {VLLM_IMAGE: vllm/vllm-openai:v0.33.0, NNSIGHT_REPO: "https://github.com/khaiwang/nnsight.git",
-          NNSIGHT_REF: 4bd56412fea0dd17c9cad0a04b8a463f35761fd6}
+          NNSIGHT_REF: 6eb41b2faec2d0336623ce528e313ee6cd71a267}
 configs:
   default:
     image: default

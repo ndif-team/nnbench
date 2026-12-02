@@ -85,14 +85,18 @@ class VLLMSyncBackend(VLLMBackend):
             clean = clean.save()
             for i, p in enumerate(clean_prompts):
                 with tracer.invoke(p):
-                    clean[i] = capture()
-        clean_acts = [c.detach().cpu() for c in clean]
+                    # host memory: a saved device tensor reaches the client on its cuda:0
+                    clean[i] = capture().cpu()
+        clean_acts = [c.detach() for c in clean]
         with model.trace(**SAMPLING) as tracer:     # trace 2: inject each into its corrupted run
             rows = [None] * n
             rows = rows.save()
             for i, p in enumerate(corrupted_prompts):
+                # bound outside the invoke: an invoke ships the names its body reads, so reading
+                # `clean_acts[i]` inside would send every request the whole list
+                clean_act = clean_acts[i]
                 with tracer.invoke(p):
-                    rows[i] = patch(clean_acts[i])
+                    rows[i] = patch(clean_act)
         return self._collect(rows, n, "patch", keep_dtype)
 
     def train_patch(self, model, source_prompts, base_prompts, capture, step):
