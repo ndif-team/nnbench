@@ -63,13 +63,15 @@ class ClickHouseServer:
 
         path = tempfile.mkdtemp(prefix="isb_dmi_clickhouse_", dir=scratch)
         port = _free_port()
-        log = open(os.path.join(path, "server.log"), "w")
-        # no config.xml in the working directory: the binary runs its embedded configuration
-        process = subprocess.Popen(
-            ["clickhouse", "server", "--", f"--tcp_port={port}", f"--http_port={_free_port()}",
-             "--listen_host=127.0.0.1", f"--logger.log={path}/clickhouse.log",
-             f"--logger.errorlog={path}/clickhouse.err.log", "--logger.level=warning"],
-            cwd=path, stdout=log, stderr=subprocess.STDOUT)
+        # no config.xml in the working directory: the binary runs its embedded configuration, whose
+        # fixed MySQL (9004) and PostgreSQL (9005) listeners the empty ports turn off
+        with open(os.path.join(path, "server.log"), "w") as log:
+            process = subprocess.Popen(
+                ["clickhouse", "server", "--", f"--tcp_port={port}", f"--http_port={_free_port()}",
+                 "--mysql_port=", "--postgresql_port=", "--send_crash_reports.enabled=false",
+                 "--listen_host=127.0.0.1", f"--logger.log={path}/clickhouse.log",
+                 f"--logger.errorlog={path}/clickhouse.err.log", "--logger.level=warning"],
+                cwd=path, stdout=log, stderr=subprocess.STDOUT)
         server = cls(process, path, port)
         deadline = time.monotonic() + SERVER_START_S
         while True:
@@ -112,6 +114,7 @@ class DMIModel:
     server: ClickHouseServer | None
     reader: object | None      # CHClickhouseDriverReadOnly
     capturing: bool
+    dirty: bool = False        # rows were captured since the table was last emptied
 
 
 class DMILibBackend(Backend):
@@ -135,8 +138,10 @@ class DMILibBackend(Backend):
         extra = {"dmx_model_id": model_id, "dmx_null_mode": self.plan is None,
                  "dmx_hook_selection": "resid_final" if self.plan is None else self.plan["hooks"],
                  "isb_dmi_layers": None if self.plan is None else self.plan["layers"],
-                 # a finished request's rows leave the GPU within 1 ms rather than waiting for the
-                 # ring to fill (dmx_drain_flush_timeout_us; DMILLM's example uses 100 ms)
+                 # a finished request's rows leave the GPU ring within 1 ms rather than waiting
+                 # for it to fill (dmx_drain_flush_timeout_us; DMILLM's example uses 100 ms). The
+                 # host engine then batches inserts as DMXGPUWorker ships it: up to 16 MiB or
+                 # 50 ms per ClickHouse insert, not configurable from the engine options.
                  "dmx_drain_flush_timeout_us": 1000}
         if self.ring_payload_mb is not None:
             extra["dmx_ring_payload_mb"] = extra["dmx_ring_pinned_mb"] = self.ring_payload_mb
@@ -173,7 +178,11 @@ class DMILibBackend(Backend):
             use_tqdm=False)
 
     def plain(self, model, units, *, new_tokens=1):
-        """The engine's own request with DMI's capture off."""
+        """The engine's own request with DMI's capture off. An engine built for a methodology DMI
+        has no cell for (null mode) times nothing."""
+        if model.plan is None:
+            raise NotImplementedError("DMI-Lib serves activation_harvest only; this engine runs "
+                                      "in null mode for a methodology it has no cell for")
         self.set_capture(model, False)
         self.generate(model, prompts_of(units), new_tokens=new_tokens)
 
@@ -182,15 +191,15 @@ class DMILibBackend(Backend):
 
     def between_calls(self, model) -> None:
         """Drop the rows earlier calls read back: a user keeps captured data, so the removal is
-        the benchmark's and stays out of the timed calls."""
+        the benchmark's and stays out of the timed calls. Only after a call that captured."""
         super().between_calls(model)
-        if model.server is not None:
+        if model.server is not None and model.dirty:
             model.server.client().execute(f"TRUNCATE TABLE IF EXISTS {DATABASE}.{TABLE}")
+            model.dirty = False
 
     def teardown(self, model) -> None:
         try:
-            if model.plan is not None:
-                model.llm.collective_rpc("stop_monitoring")     # DMI: flush before shutdown
+            model.llm.collective_rpc("stop_monitoring")     # DMI: flush before shutdown, null mode too
             model.llm.llm_engine.engine_core.shutdown()
         finally:
             if model.reader is not None:

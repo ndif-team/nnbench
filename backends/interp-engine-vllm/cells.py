@@ -481,8 +481,11 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
     """`capture_generation` returns the point at prompt and generated positions,
     [prompt_len + generated_len - 1, d_model] on CPU (`protocol.py`); the rows from the last prompt
     token on are the newest position of each decode step, returned as [new_tokens, B, d_model].
-    `export=False` is the same greedy decode with no capture and returns the engine's tokens
-    `[new_tokens, B, 1]` (`generate_steps`)."""
+    `capture_generation` builds its own `SamplingParams(max_tokens, temperature, seed)` and takes
+    no `min_tokens` or `ignore_eos` (vllm_backend.py, 1.14.3), so a prompt that reaches EOS early
+    has fewer rows than steps; the call refuses it rather than pad the decode. `export=False` is the
+    same greedy decode with no capture and returns the engine's tokens `[new_tokens, B, 1]`
+    (`generate_steps`, held to its length with `stop_at_eos=False`)."""
     ids = _ids(model, units)
     engine = model.engine.model
     if not export:
@@ -495,8 +498,10 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
     rows = []
     for row, (_, acts) in zip(ids, results):
         steps = acts[to_address(point)][len(row) - 1:]
-        if len(steps) != new_tokens:     # an early EOS shortens the decode
-            raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}")
+        if len(steps) != new_tokens:
+            raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}: the "
+                               f"request stopped at EOS, and capture_generation takes no "
+                               f"min_tokens or ignore_eos to hold it to its length")
         rows.append(steps)
     return torch.stack(rows, dim=1)                                           # [new_tokens, B, d_model]
 

@@ -65,10 +65,10 @@ configs:
   0-28-0/eager/tp8: {image: 0-28-0, options: {<<: *base, enforce_eager: true, tensor_parallel_size: 8}, gpus: 8}
   0-30-0/tp8: {image: 0-30-0, options: {<<: *base, tensor_parallel_size: 8}, gpus: 8}
   0-30-0/eager/tp8: {image: 0-30-0, options: {<<: *base, enforce_eager: true, v2_model_runner: false, tensor_parallel_size: 8}, gpus: 8}
-  0-30-0/pp2-tp4: {image: 0-30-0, options: {<<: *base, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
-  0-30-0/eager/pp2-tp4: {image: 0-30-0, options: {<<: *base, enforce_eager: true, v2_model_runner: false, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
-  0-30-0/pp4-tp2: {image: 0-30-0, options: {<<: *base, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
-  0-30-0/eager/pp4-tp2: {image: 0-30-0, options: {<<: *base, enforce_eager: true, v2_model_runner: false, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  0-30-0/pp2-tp4: {image: 0-30-0, options: {<<: *base, max_model_len: 8192, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  0-30-0/eager/pp2-tp4: {image: 0-30-0, options: {<<: *base, max_model_len: 8192, enforce_eager: true, v2_model_runner: false, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  0-30-0/pp4-tp2: {image: 0-30-0, options: {<<: *base, max_model_len: 8192, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  0-30-0/eager/pp4-tp2: {image: 0-30-0, options: {<<: *base, max_model_len: 8192, enforce_eager: true, v2_model_runner: false, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
   0-33-0: {image: 0-33-0, options: &unchunked33 {<<: *base, enable_chunked_prefill: false}}
   0-33-0/eager: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true}}
   0-33-0/tp2: {image: 0-33-0, options: {<<: *unchunked33, tensor_parallel_size: 2}, gpus: 2}
@@ -77,7 +77,7 @@ configs:
   0-33-0/eager/tp4: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true, tensor_parallel_size: 4}, gpus: 4}
   0-33-0/tp8: {image: 0-33-0, options: {<<: *unchunked33, tensor_parallel_size: 8}, gpus: 8}
   0-33-0/eager/tp8: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true, tensor_parallel_size: 8}, gpus: 8}
-  0-33-0/pp2-tp4: {image: 0-33-0, options: {<<: *unchunked33, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
-  0-33-0/eager/pp2-tp4: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
-  0-33-0/pp4-tp2: {image: 0-33-0, options: {<<: *unchunked33, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
-  0-33-0/eager/pp4-tp2: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  0-33-0/pp2-tp4: {image: 0-33-0, options: {<<: *unchunked33, max_model_len: 8192, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  0-33-0/eager/pp2-tp4: {image: 0-33-0, options: {<<: *unchunked33, max_model_len: 8192, enforce_eager: true, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  0-33-0/pp4-tp2: {image: 0-33-0, options: {<<: *unchunked33, max_model_len: 8192, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  0-33-0/eager/pp4-tp2: {image: 0-33-0, options: {<<: *unchunked33, max_model_len: 8192, enforce_eager: true, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}

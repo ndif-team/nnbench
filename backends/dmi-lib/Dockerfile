@@ -24,9 +24,17 @@ RUN git clone https://github.com/ProjectDMX/DMI.git /opt/dmi \
 RUN cmake -S /opt/dmi/third_party/clickhouse-cpp -B /opt/dmi/third_party/clickhouse-cpp/build \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     && cmake --build /opt/dmi/third_party/clickhouse-cpp/build -j
+# The base image is CUDA's base flavour: the driver library the backend links (-lcuda) is only the
+# toolkit's stub, which LIBRARY_PATH must name, and /usr/local/cuda-13 and cuda-13.0 are both
+# toolkits to native/cuda_toolkit.py, so CUDA_HOME picks one. Both apply to the build alone. The
+# check loads the three extensions (the backend through a libcuda.so.1 link to the stub, since a
+# build has no driver) and imports the integration, which runs require_compatible_runtime().
 RUN python3 -m pip install --no-cache-dir --no-deps -e /opt/dmi -e /opt/dmi/third_party/vllm-integration \
     && python3 -m pip install --no-cache-dir "clickhouse-driver>=0.2.0" \
-    && make -C /opt/dmi/native -j PYTHON=python3 SM_ARCH=${SM_ARCH} \
-    && python3 -c "import dmi.api.v1, dmi.configuration" \
+    && CUDA_HOME=/usr/local/cuda LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+        make -C /opt/dmi/native -j PYTHON=python3 SM_ARCH=${SM_ARCH} \
+    && mkdir /tmp/cuda-stub && ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stub/libcuda.so.1 \
+    && LD_LIBRARY_PATH=/tmp/cuda-stub:${LD_LIBRARY_PATH} python3 -c "from dmi.transport import native; [native._load_named_extension(name) for name in ('_native_backend', '_dmi_native_sink', '_dmi_native_store')]; import dmi.api.v1, dmi.configuration, dmi_vllm_integration.adapter" \
+    && rm -rf /tmp/cuda-stub \
     && mkdir -p /models /outputs \
     && chmod 0777 /models /outputs

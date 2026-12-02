@@ -27,6 +27,33 @@ def prompts_of(units):
     return out
 
 
+class SerialTokenizer:
+    """The clients' own tokenizer, one call at a time. A Hugging Face fast tokenizer raises
+    "Already borrowed" when two threads call it at once (each call sets its truncation state), so
+    concurrent clients cannot share one instance with each other (or, where an engine renders
+    prompts with the same instance, with it). Every method call goes through one lock."""
+
+    def __init__(self, tokenizer):
+        import threading
+
+        self._tokenizer = tokenizer
+        self._lock = threading.Lock()
+
+    def __call__(self, *args, **kwargs):
+        with self._lock:
+            return self._tokenizer(*args, **kwargs)
+
+    def __getattr__(self, name):
+        attr = getattr(self._tokenizer, name)
+        if not callable(attr):
+            return attr
+
+        def serial(*args, **kwargs):
+            with self._lock:
+                return attr(*args, **kwargs)
+        return serial
+
+
 class Backend:
     name = "base"
 

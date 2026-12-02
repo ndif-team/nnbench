@@ -47,52 +47,35 @@ def test_harvest_layers_skip_the_baseline_and_wrap_negative_indices(tmp_path):
     assert sorted(len(p.items) for p in plans) == [1, 1, 1]
 
 
-class _Handle:
-    """A request's lazy view whose rows land in ClickHouse over `lag` reads."""
+class _Reader:
+    """DMI's reader over an in-memory table of `(model_id, request_id, act_name, layer_no, start,
+    tensor)` rows: the cell's token-count query, its row query, and `torch_decode`. A row lands
+    in the table only after `lag` count queries, as persistence lags the generate."""
+    database, table = "default", "offload"
 
-    def __init__(self, store, lag):
-        self.store, self.lag, self.reads = store, lag, 0
+    def __init__(self, rows, lag=2):
+        self.rows, self.lag, self.queries = rows, lag, []
 
-    def _view(self, field):
-        value = self.store[field]
-        if self.reads < self.lag:            # still persisting: one token short
-            return tuple(t[:, :-1] for t in value) if isinstance(value, tuple) else value[:, :-1]
-        return value
+    def custom_select(self, query, params):
+        self.queries.append(query)
+        landed = [r for r in self.rows if r[0] == params["model_id"]
+                  and r[1] in params["request_ids"] and r[2] in params["acts"]]
+        if query.startswith("SELECT request_id, act_name, layer_no, sum("):
+            if len(self.queries) <= self.lag:              # still persisting: one token short
+                landed = [r[:5] + (r[5][:-1],) for r in landed]
+            counts = {}
+            for m, rid, act, layer, start, t in landed:
+                key = (rid.encode(), act.encode(), layer)
+                counts[key] = counts.get(key, 0) + t.shape[0]
+            return [(*key, n) for key, n in counts.items()]
+        assert query.startswith("SELECT request_id, act_name, layer_no, start_token_idx, dtype")
+        return [(rid.encode(), act.encode(), layer, start, t.dtype, list(t.shape), t)
+                for m, rid, act, layer, start, t in reversed(landed)]   # any row order
 
-    @property
-    def hidden_states(self):
-        self.reads += 1
-        return self._view("hidden_states")
-
-    @property
-    def final_residual(self):
-        self.reads += 1
-        return self._view("final_residual")
-
-    def clear_cache(self, field):
-        pass
-
-
-def _install_dmi(monkeypatch, stores, lag=2):
-    api = ModuleType("dmi.api.v1")
-    calls = []
-
-    class InternalRequirements:
-        def __init__(self):
-            self.fields = {}
-
-        def require(self, field, *, count, **kwargs):
-            self.fields[field] = count
-
-    def make_lazy_internal(model_id, reader, requirements, *, request_ids):
-        calls.append((model_id, dict(requirements.fields), request_ids))
-        return _Handle(stores[request_ids[0]], lag)
-
-    api.InternalRequirements, api.make_lazy_internal = InternalRequirements, make_lazy_internal
-    for name in ("dmi", "dmi.api"):
-        monkeypatch.setitem(sys.modules, name, ModuleType(name))
-    monkeypatch.setitem(sys.modules, "dmi.api.v1", api)
-    return calls
+    @staticmethod
+    def torch_decode(dtype, shape, payload):
+        assert payload.dtype == dtype and list(payload.shape) == shape
+        return payload
 
 
 @pytest.fixture
@@ -122,18 +105,30 @@ N, D = 6, 3
 
 
 def _stream(request, after_layer, tokens):
-    return torch.full((1, tokens, D), 100.0 * request + after_layer) + torch.arange(tokens)[:, None]
+    return torch.full((tokens, D), 100.0 * request + after_layer) + torch.arange(tokens)[:, None]
 
 
-def _stores(lengths, plan):
+def _table(lengths, plan, model_id="isb-x"):
+    """The engine's rows for requests req0.. as DMI writes them: `resid_pre` at layer L (the
+    stream after layer L - 1) and the global `resid_final`, each prompt in two chunks, plus an
+    earlier call's request and another engine's rows."""
     start, end = plan["layers"] or (None, None)
-    stores = {}
+    rows = [(model_id, "earlier", "blocks.hook_resid_pre", 1, 0, _stream(9, 0, 2)),
+            ("other-engine", "req0", "hook_resid_final", -1, 0, _stream(9, N - 1, 2))]
     for r, tokens in enumerate(lengths):
-        stores[f"req{r}"] = {"final_residual": _stream(r, N - 1, tokens)}
-        if start is not None:   # resid_pre at layer L is the stream after layer L - 1
-            stores[f"req{r}"]["hidden_states"] = tuple(_stream(r, L - 1, tokens)
-                                                       for L in range(start, end + 1))
-    return stores
+        sites = [("hook_resid_final", -1, N - 1)]
+        if start is not None:
+            sites += [("blocks.hook_resid_pre", L, L - 1) for L in range(start, end + 1)]
+        for act, layer_no, after in sites:
+            full, cut = _stream(r, after, tokens), tokens // 2
+            rows += [(model_id, f"req{r}", act, layer_no, 0, full[:cut]),
+                     (model_id, f"req{r}", act, layer_no, cut, full[cut:])]
+    return [row for row in rows if row[5].shape[0]]
+
+
+def _model(plan, rows, lag=2):
+    return SimpleNamespace(plan=plan, n_layers=N, model_id="isb-x", reader=_Reader(rows, lag),
+                           dirty=False)
 
 
 @pytest.mark.parametrize("params,read", [
@@ -141,44 +136,61 @@ def _stores(lengths, plan):
     ({"layer": -1}, [N - 1]),
     ({"layers": (N - 1, 0, 3)}, [N - 1, 0, 3]),
 ])
-def test_harvest_reads_each_request_once_complete_in_request_order(cells, monkeypatch, params,
-                                                                   read):
+def test_harvest_reads_the_call_back_in_two_queries_once_complete(cells, params, read):
     lengths = {"a": 4, "bb": 7, "c": 1}
     plan = backend.capture_plan(read, N)
-    calls = _install_dmi(monkeypatch, _stores(list(lengths.values()), plan))
-    model = SimpleNamespace(plan=plan, n_layers=N, model_id="isb-x", reader=object())
+    model = _model(plan, _table(list(lengths.values()), plan))
     be = _Be(lengths)
     out = cells.activation_harvest(be, model, list(lengths), **params)
-    expected = torch.stack([torch.cat([_stream(r, i, t)[0] for r, t in enumerate(lengths.values())])
+    expected = torch.stack([torch.cat([_stream(r, i, t) for r, t in enumerate(lengths.values())])
                             for i in read])
     assert torch.equal(out, expected if "layers" in params else expected[0])
-    assert be.capture == [True]
-    assert [c[2] for c in calls] == [["req0"], ["req1"], ["req2"]]
-    if plan["layers"]:
-        assert calls[0][1]["hidden_states"] == plan["layers"][1] - plan["layers"][0] + 1
+    assert be.capture == [True] and model.dirty
+    # polled counts until every request held its tokens (lag 2), then one row query; every query
+    # names this call's requests, so an earlier call's rows are never read
+    assert [q.split(",")[3].strip()[:3] for q in model.reader.queries] == ["sum"] * 3 + ["sta"]
     check = cells.activation_harvest(be, model, list(lengths), layer=read[0], check=True)
     assert check.dtype == torch.float32 and torch.equal(check, expected[0].float())
 
 
-def test_harvest_refuses_a_layer_the_engine_does_not_capture(cells, monkeypatch):
-    _install_dmi(monkeypatch, {})
-    model = SimpleNamespace(plan=backend.capture_plan([2], N), n_layers=N, model_id="m",
-                            reader=object())
+def test_harvest_refuses_a_layer_the_engine_does_not_capture(cells):
+    model = _model(backend.capture_plan([2], N), [])
     with pytest.raises(RuntimeError, match=r"not the stream after layers \[4\]"):
         cells.activation_harvest(_Be({"a": 2}), model, ["a"], layer=4)
 
 
 def test_harvest_times_out_when_rows_never_complete(cells, monkeypatch):
     plan = backend.capture_plan([2], N)
-    _install_dmi(monkeypatch, _stores([3], plan), lag=10**9)
+    model = _model(plan, _table([3], plan), lag=10**9)
     monkeypatch.setattr(cells, "READBACK_S", 0.01)
-    model = SimpleNamespace(plan=plan, n_layers=N, model_id="m", reader=object())
-    with pytest.raises(RuntimeError, match=r"holds \[2\] rows of hidden_states for a 3-token"):
+    with pytest.raises(RuntimeError, match=r"holds 1 rows of .* for request 'req0', a 3-token"):
         cells.activation_harvest(_Be({"a": 3}), model, ["a"], layer=2)
 
 
-def test_export_off_baseline_generates_with_capture_off(cells, monkeypatch):
-    _install_dmi(monkeypatch, {})
+def test_harvest_refuses_tokens_captured_twice(cells):
+    plan = backend.capture_plan([2], N)
+    rows = _table([3], plan)
+    rows.append(("isb-x", "req0", "blocks.hook_resid_pre", 3, 0, _stream(0, 2, 3)))
+    with pytest.raises(RuntimeError, match="more rows than the prompt has tokens"):
+        cells.activation_harvest(_Be({"a": 3}), _model(plan, rows, lag=0), ["a"], layer=2)
+
+
+def test_backend_truncates_only_after_a_capture_and_times_no_plain_request_in_null_mode():
+    executed = []
+    server = SimpleNamespace(client=lambda: SimpleNamespace(execute=executed.append))
+    model = SimpleNamespace(plan=backend.capture_plan([2], N), server=server, dirty=False)
+    be = backend.DMILibBackend(plan=model.plan)
+    be.between_calls(model)
+    assert executed == []
+    model.dirty = True
+    be.between_calls(model)
+    be.between_calls(model)
+    assert executed == ["TRUNCATE TABLE IF EXISTS default.offload"] and not model.dirty
+    with pytest.raises(NotImplementedError, match="null mode"):
+        backend.DMILibBackend(plan=None).plain(SimpleNamespace(plan=None), ["a"])
+
+
+def test_export_off_baseline_generates_with_capture_off(cells):
     be = _Be({"a": 2, "b": 3})
     out = cells.activation_harvest(be, SimpleNamespace(n_layers=N), ["a", "b"], layer=2,
                                    export=False)

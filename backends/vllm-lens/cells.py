@@ -117,8 +117,17 @@ def _logits(saved_dicts):
 
 
 def _steps(saved_dicts, new_tokens):
-    """Each request's per-step readout rows -> `[new_tokens, B, vocab]`."""
-    return torch.stack([torch.cat(_rows(saved, new_tokens)) for saved in saved_dicts], dim=1)
+    """Each request's first `new_tokens` per-step readout rows -> `[new_tokens, B, vocab]`. Under
+    pipeline parallelism vLLM V1 can run a request's hook on forwards past its last token (two
+    surplus rows at pp4-tp2); those trail the real steps and are dropped. Fewer rows (an early
+    EOS, a chunked prefill) still raise."""
+    per_request = []
+    for saved in saved_dicts:
+        rows = _rows(saved)
+        if len(rows) < new_tokens:
+            raise RuntimeError(f"collected {len(rows)} readout rows, expected at least {new_tokens}")
+        per_request.append(torch.cat(rows[:new_tokens]))
+    return torch.stack(per_request, dim=1)
 
 
 def _in_order(stacked, hooked, listed):

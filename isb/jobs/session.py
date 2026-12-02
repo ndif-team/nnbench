@@ -20,6 +20,7 @@ SLOT_BEGIN_PREFIX = "[isb-session] slot-begin "
 SLOT_END_PREFIX = "[isb-session] slot-end "
 
 _BUNDLED_VLLM_SYSTEMS = frozenset({
+    "dmi-lib",
     "nnsight-vllm",
     "vllm-lens",
     "interp-engine-vllm",
@@ -206,13 +207,13 @@ def engine_signature(chosen: Config, spec, *, share: bool = True) -> tuple:
             elif chosen.system == "vllm-lens":
                 # 1.3.0 installs sticky Q/K hooks on the first attention_pattern call.
                 extra["qk_hooks"] = spec.methodology == "attention_pattern"
+            elif chosen.system == "dmi-lib":
+                # the engine captures the layers it was built for (backends/dmi-lib/worker.py)
+                extra["harvest_layers"] = spec_harvest_layers(spec)
         else:
             merged = merge_requirements(spec.vllm_kwargs,
                                         merge_requirements(spec.hf_kwargs, chosen.options))
             extra = {"custom_system": chosen.system}
-            if chosen.system == "dmi-lib":
-                # the engine captures the layers it was built for (backends/dmi-lib/worker.py)
-                extra["harvest_layers"] = spec_harvest_layers(spec)
     except ValueError:
         # Conflicting model/backend options: isolate so the worker records this job's own failure.
         return ("conflict", chosen.name, id(spec))

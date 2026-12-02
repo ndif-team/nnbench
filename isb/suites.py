@@ -355,13 +355,14 @@ SUITES = {s.name: s for s in (
                     "vllm-plain/0-33-0/tp8", "nnsight-vllm/paper/opt/taps/tp8"),
           reference="nnsight-vllm/paper/opt/taps/tp4", comparison="equivalence", timeout=7200),
     # EQ3 pipeline parallelism on Llama-3.1-70B (Fig. 8, PP=2 x TP=4 and PP=4 x TP=2): stage-local
-    # decode steering, multi-stage harvesting, and the monitor's cross-stage (layer 10 -> 20) and
+    # decode steering, every-layer harvesting, and the monitor's cross-stage (layer 10 -> 50) and
     # remote-head (10 -> head -> 14) rows over 64 decode steps; vLLM-Lens is the PP-capable baseline.
     Suite("somna-eq3-pp",
-          entries=(Entry(("gen_steering", "activation_harvest"), ("llama3.1-70b",), size=32,
-                         labels=(_W1_STEER, _W2_HARVEST)),
+          entries=(Entry(("gen_steering",), ("llama3.1-70b",), size=32, labels=(_W1_STEER,)),
+                   Entry(("activation_harvest_layers",), ("llama3.1-70b",), size=32,
+                         labels=(_W2_HARVEST_ALL,)),
                    Entry(("conditional_gen_monitor",), ("llama3.1-70b",), size=32, new_tokens=64,
-                         labels=("probe at 1/8 depth, steer at 1/4 depth, half flagged",
+                         labels=("probe at 1/8 depth, steer at 5/8 depth, half flagged",
                                  "logit-lens condition at 1/8 depth, steer at 0.175 depth, "
                                  "half flagged"))),
           backends=("vllm-lens/1-3-0/opt/pp2-tp4", "vllm-lens/1-3-0/opt/pp4-tp2",

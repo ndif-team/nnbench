@@ -8,7 +8,7 @@ import contextlib
 from dataclasses import dataclass, field
 from importlib import metadata
 
-from isb.backends.base import Backend, prompts_of
+from isb.backends.base import Backend, SerialTokenizer, prompts_of
 from isb.jobs.worker import merge_requirements, options
 from isb.runs import EngineConfig, RunConfig
 
@@ -16,7 +16,8 @@ from isb.runs import EngineConfig, RunConfig
 @dataclass
 class EngineModel:
     engine: object             # interp_engine SyncModel over the vLLM backend
-    tokenizer: object          # the checkpoint's HF tokenizer, used exactly as the nnsight cells do
+    tokenizer: object          # the checkpoint's HF tokenizer, used exactly as the nnsight cells
+                               # do, one call at a time across client threads (SerialTokenizer)
     config: object             # the checkpoint's HF config; model identity reads its revision
     n_layers: int
     maps: dict = field(default_factory=dict)      # J-lens transport maps, built once per model
@@ -52,7 +53,7 @@ class InterpEngineBackend(Backend):
         engine = sync_model(load_model(repo, backend=self.backend, **self.engine_options))
         engine.warmup()
         config = AutoConfig.from_pretrained(repo)
-        model = EngineModel(engine, AutoTokenizer.from_pretrained(repo), config,
+        model = EngineModel(engine, SerialTokenizer(AutoTokenizer.from_pretrained(repo)), config,
                             config.num_hidden_layers)
         # The engine wraps its runner's input preparation on the first capture, steer or attention
         # registration and keeps the wrapper (vllm_capture/_demux.py, `_ensure_patched`); one

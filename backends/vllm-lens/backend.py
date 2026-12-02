@@ -13,7 +13,7 @@ import threading
 from dataclasses import dataclass, field
 from importlib import metadata
 
-from isb.backends.base import Backend, prompts_of
+from isb.backends.base import Backend, SerialTokenizer, prompts_of
 from isb.jobs.worker import merge_requirements, options
 from isb.runs import EngineConfig, RunConfig
 
@@ -122,34 +122,6 @@ class VLLMLensBackend(Backend):
 
 class VLLMLensOptBackend(VLLMLensBackend):
     name = "vllm_lens_opt"
-
-
-class SerialTokenizer:
-    """The clients' own tokenizer, one call at a time. A Hugging Face fast tokenizer raises
-    "Already borrowed" when two threads call it at once (each call sets its truncation state), so
-    concurrent clients cannot share one instance with each other or with the engine's renderer,
-    which tokenizes every prompt with its own (vLLM 0.19.1 `renderers/base.py`, `_tokenize_prompt`).
-    Every method call goes through one lock."""
-
-    def __init__(self, tokenizer):
-        import threading
-
-        self._tokenizer = tokenizer
-        self._lock = threading.Lock()
-
-    def __call__(self, *args, **kwargs):
-        with self._lock:
-            return self._tokenizer(*args, **kwargs)
-
-    def __getattr__(self, name):
-        attr = getattr(self._tokenizer, name)
-        if not callable(attr):
-            return attr
-
-        def serial(*args, **kwargs):
-            with self._lock:
-                return attr(*args, **kwargs)
-        return serial
 
 
 class AsyncRequests:
