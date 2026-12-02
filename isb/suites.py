@@ -335,7 +335,8 @@ SUITES = {s.name: s for s in (
       for size, model, tp, hf, dmi in (
           ("8b", "llama3.1-8b", "", "", _dmi_with_floor("")),
           ("70b", "llama3.1-70b", "/tp4", "/tp4", _dmi_with_floor("/tp4")),
-          ("405b", "llama3.1-405b-fp8", "/tp8", "/tp8", ()))),
+          # the 405B FP8 checkpoint on HF needs the compressed-tensors TP config (hf_ct_fp8_tp.py)
+          ("405b", "llama3.1-405b-fp8", "/tp8", "/fp8/tp8", ()))),
     # EQ1 trigger rate on Llama-3.1-70B: the monitor with no, half and every request flagged, at
     # B=256 only.
     Suite("somna-eq1-branch-70b",

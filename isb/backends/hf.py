@@ -62,7 +62,7 @@ class HFBackend(Backend):
 
     def __init__(self, force_text_causal: bool = False, dtype: str | None = None,
                  attn_implementation: str = "eager", device_map: str | None = None,
-                 tp_size: int = 1):
+                 tp_size: int = 1, fp8_tp: bool = False):
         # force_text_causal: load through AutoModelForCausalLM for a text-only checkpoint of a
         # multimodal-wrapper architecture (Qwen/Qwen3.5-4B), which nnsight's guard otherwise refuses.
         self.force_text_causal = force_text_causal
@@ -75,6 +75,11 @@ class HFBackend(Backend):
         self.tp_size = tp_size
         if tp_size > 1 and device_map is not None:
             raise ValueError("tp_size and device_map are mutually exclusive")
+        # a compressed-tensors per-tensor FP8 checkpoint on the FP8 kernel, sharded with tp_size
+        # (hf_ct_fp8_tp.py)
+        self.fp8_tp = fp8_tp
+        if fp8_tp and tp_size < 2:
+            raise ValueError("fp8_tp needs tp_size > 1")
 
     def load(self, repo: str, device: str = "cuda:0"):
         import torch
@@ -96,9 +101,19 @@ class HFBackend(Backend):
             # this rank's GPU, so the timer's CUDA sync and peak memory read the device it runs on
             torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
             kw["distributed_config"] = DistributedConfig(tp_size=self.tp_size)
+            if self.fp8_tp:
+                from transformers import CompressedTensorsConfig
+
+                from isb.backends import hf_ct_fp8_tp
+
+                hf_ct_fp8_tp.install()
+                kw["quantization_config"] = CompressedTensorsConfig(use_optimized_inference=True)
         else:
             kw["device_map"] = self.device_map or device
-        return LanguageModel(repo, dispatch=True, attn_implementation=self.attn_implementation, **kw)
+        model = LanguageModel(repo, dispatch=True, attn_implementation=self.attn_implementation, **kw)
+        if self.fp8_tp:
+            hf_ct_fp8_tp.finalize(model._module)
+        return model
 
     def run(self, model, prompts, build, *, keep_dtype=False):
         import torch

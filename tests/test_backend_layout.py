@@ -158,6 +158,47 @@ def test_plain_vllm_ep_and_tp8_configs():
         assert layout.config(f"vllm-plain/{name}").options["max_model_len"] == 8192
 
 
+def test_hf_fp8_tp_patches_transformers_before_loading_and_finalizes_after(monkeypatch):
+    """`nnsight-hf/0-8-1/fp8/tp8` reaches HFBackend as `fp8_tp`, whose load installs the FP8 scale
+    patch and passes compressed-tensors' optimized-inference config before LanguageModel builds
+    the model, then removes the decompression hook from the loaded module."""
+    import types
+
+    from isb.backends import hf, hf_ct_fp8_tp
+
+    chosen = layout.config("nnsight-hf/0-8-1/fp8/tp8")
+    assert chosen.tag == "isb-nnsight-hf-0-8-1-tf5-19-fp8:local"
+    assert (chosen.gpus, chosen.ranks) == (8, 8)
+    calls = []
+    monkeypatch.setattr(hf_ct_fp8_tp, "install", lambda: calls.append("install"))
+    monkeypatch.setattr(hf_ct_fp8_tp, "finalize", lambda module: calls.append(("finalize", module)))
+
+    class LanguageModel:
+        def __init__(self, repo, **kw):
+            calls.append(("load", repo, type(kw["quantization_config"]).__name__,
+                          kw["quantization_config"].use_optimized_inference,
+                          kw["distributed_config"].tp_size, kw["dtype"]))
+            self._module = "the transformers model"
+
+    class CompressedTensorsConfig:          # the real one needs compressed-tensors (the image has it)
+        def __init__(self, use_optimized_inference=False):
+            self.use_optimized_inference = use_optimized_inference
+
+    import transformers
+    monkeypatch.setattr(transformers, "CompressedTensorsConfig", CompressedTensorsConfig)
+    monkeypatch.setitem(sys.modules, "nnsight", types.SimpleNamespace(LanguageModel=LanguageModel))
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    import torch
+    monkeypatch.setattr(torch.cuda, "set_device", lambda index: None)
+    be = hf.HFBackend(**chosen.options)
+    be.load("org/fp8-checkpoint")
+    assert calls == ["install",
+                     ("load", "org/fp8-checkpoint", "CompressedTensorsConfig", True, 8, torch.bfloat16),
+                     ("finalize", "the transformers model")]
+    with pytest.raises(ValueError, match="fp8_tp needs tp_size > 1"):
+        hf.HFBackend(fp8_tp=True)
+
+
 @pytest.mark.parametrize("config,coalesce", [
     ("paper", True), ("paper/no-coalesce", False), ("paper/opt/taps/no-coalesce", False)])
 def test_no_coalesce_configs_turn_off_the_engines_coalescer(monkeypatch, config, coalesce):
