@@ -192,7 +192,22 @@ def test_backend_truncates_only_on_discard_after_a_capture_and_times_no_plain_re
     assert executed == []
     be.discard_exports(model)
     be.discard_exports(model)
-    assert executed == ["TRUNCATE TABLE IF EXISTS default.offload"] and not model.dirty
+    # SYNC: the dropped parts' space is free before the next call
+    assert executed == ["TRUNCATE TABLE IF EXISTS default.offload SYNC"] and not model.dirty
+
+
+def test_clickhouse_data_goes_to_the_named_scratch_then_output_then_shm(tmp_path, monkeypatch):
+    monkeypatch.setenv("ISB_DMI_SCRATCH", str(tmp_path))
+    assert backend.clickhouse_scratch() == str(tmp_path)
+    monkeypatch.delenv("ISB_DMI_SCRATCH")
+    writable = {"/output": True}
+    monkeypatch.setattr(backend.os.path, "isdir", lambda path: path in writable)
+    monkeypatch.setattr(backend.os, "access", lambda path, mode: writable[path])
+    assert backend.clickhouse_scratch() == "/output"             # the container's job mount
+    writable["/output"] = False
+    assert backend.clickhouse_scratch() == "/dev/shm"            # a read-only mount
+    del writable["/output"]
+    assert backend.clickhouse_scratch() == "/dev/shm"            # a host with no /output
     with pytest.raises(NotImplementedError, match="null mode"):
         backend.DMILibBackend(plan=None).plain(SimpleNamespace(plan=None), ["a"])
 

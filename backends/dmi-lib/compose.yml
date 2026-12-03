@@ -7,7 +7,8 @@ services:
     working_dir: /workspace
     entrypoint: [python3, -m, isb.jobs.entry]
     user: "${ISB_UID:-1000}:${ISB_GID:-1000}"
-    # ClickHouse keeps the captured rows under /dev/shm until the next call drops them (backend.py)
+    # ClickHouse keeps the captured rows under /output (the run directory's disk) until the next
+    # call drops them; /dev/shm is its fallback where /output is not writable (backend.py)
     shm_size: 32gb
     cpuset: ${ISB_CPUSET_CPUS:-}
     environment:

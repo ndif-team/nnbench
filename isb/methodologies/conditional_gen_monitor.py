@@ -43,6 +43,7 @@ from .steering import cached_head_direction, resolve_token
 timed_check_of("conditional_gen_monitor")(generated_tokens_match)
 
 CONDITIONS = ("probe", "lens")
+HF_CALIBRATION_BATCH = 16       # prompts per HF calibration decode
 # backend -> (its loaded model, {calibration key: threshold}), kept by `per_model`
 _THRESHOLDS = weakref.WeakKeyDictionary()
 
@@ -160,8 +161,13 @@ def _monitor_cell(be, model, m, units, *, probe_layer, layer, new_tokens, target
                 return _score(early, condition, probe, _lens(m, model, condition, engine),
                               token_id, copies).unsqueeze(-1)                       # [B, 1]
 
-        return be.generate(model, prompts, score_step, new_tokens=new_tokens,
-                           bounded=True).amax(0).reshape(-1)
+        # HF pads one static batch per call, so the calibration prompts go in chunks; the engine
+        # batches its own requests
+        size = len(prompts) if engine else HF_CALIBRATION_BATCH
+        return torch.cat([
+            be.generate(model, prompts[start:start + size], score_step, new_tokens=new_tokens,
+                        bounded=True).amax(0).reshape(-1)
+            for start in range(0, len(prompts), size)])
 
     tau = calibrated_threshold(
         be, model, (probe_layer, condition, target, trigger_rate, new_tokens, residual,

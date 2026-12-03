@@ -50,6 +50,16 @@ def _free_port():
         return probe.getsockname()[1]
 
 
+def clickhouse_scratch():
+    """Where the ClickHouse data directory is made: ISB_DMI_SCRATCH when set, else the job's
+    writable /output mount (the disk under the run directory), else /dev/shm (a host with no
+    /output, as in the tests)."""
+    chosen = os.environ.get("ISB_DMI_SCRATCH")
+    if chosen:
+        return chosen
+    return "/output" if os.path.isdir("/output") and os.access("/output", os.W_OK) else "/dev/shm"
+
+
 @dataclass
 class ClickHouseServer:
     """A ClickHouse server on localhost, its data in `path`."""
@@ -58,10 +68,10 @@ class ClickHouseServer:
     port: int
 
     @classmethod
-    def start(cls, scratch="/dev/shm"):
+    def start(cls, scratch=None):
         from clickhouse_driver import Client
 
-        path = tempfile.mkdtemp(prefix="isb_dmi_clickhouse_", dir=scratch)
+        path = tempfile.mkdtemp(prefix="isb_dmi_clickhouse_", dir=scratch or clickhouse_scratch())
         port = _free_port()
         # no config.xml in the working directory: the binary runs its embedded configuration, whose
         # fixed MySQL (9004) and PostgreSQL (9005) listeners the empty ports turn off
@@ -192,9 +202,10 @@ class DMILibBackend(Backend):
     def discard_exports(self, model) -> None:
         """Drop the captured rows once the harness has read back the ones it keeps: a user keeps
         captured data, so the removal is the benchmark's and stays out of the timed calls. Only
-        after a call that captured."""
+        after a call that captured. SYNC frees the dropped parts' space before the next call;
+        without it ClickHouse keeps them for 480 s."""
         if model.server is not None and model.dirty:
-            model.server.client().execute(f"TRUNCATE TABLE IF EXISTS {DATABASE}.{TABLE}")
+            model.server.client().execute(f"TRUNCATE TABLE IF EXISTS {DATABASE}.{TABLE} SYNC")
             model.dirty = False
 
     def teardown(self, model) -> None:

@@ -286,6 +286,20 @@ def test_lifecycle_always_cleans_and_validates(tmp_path, fake_docker, kind, stat
     assert json.loads((tmp_path / "output" / "execution.json").read_text())["status"] == status
 
 
+@pytest.mark.parametrize("locked", [True, False])
+def test_the_execution_record_says_whether_the_timed_lock_was_on(tmp_path, fake_docker, monkeypatch,
+                                                                 locked):
+    experiment, _, _ = fake_docker
+    monkeypatch.setenv("ISB_TIMED_LOCK_PATH", "/stale")           # only ISB_TIMED_LOCK turns it on
+    if locked:
+        monkeypatch.setenv("ISB_TIMED_LOCK", str(tmp_path / "timed.lock"))
+    else:
+        monkeypatch.delenv("ISB_TIMED_LOCK", raising=False)
+    record = local.run_job("third-party/default", tmp_path / "job", experiment, tmp_path / "output", root=tmp_path)
+    assert record["timed_lock"] is locked
+    assert json.loads((tmp_path / "output" / "execution.json").read_text())["timed_lock"] is locked
+
+
 def test_cancel_cleans_before_propagating(tmp_path, fake_docker):
     experiment, calls, behavior = fake_docker
     behavior["kind"] = "cancel"

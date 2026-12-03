@@ -121,3 +121,33 @@ def test_prompts_per_decode_shrink_as_the_layers_read_grow(cells, n_layers, call
     assert torch.equal(out, rows * 2)
     assert len(sizes) == calls and sizes[-1] == last * n_layers
     assert max(sizes) <= max(cells.READOUT_ROW_BUDGET, n_layers)
+
+
+def test_plain_runs_both_sides_of_a_pair_unit_at_the_llm_class_token_budget(cells, monkeypatch):
+    """`plain` tokenizes the prompts of its units, a pair unit being its two prompts (activation
+    patching's floor), and every config asks vLLM for the 16384 batched tokens its `LLM` class
+    gives the other systems."""
+    import threading
+
+    from isb.jobs import layout
+
+    backend = importlib.import_module("backends.interp-engine-vllm.backend")
+    model, _ = _model()
+    model.steer_lock, model.global_steer_key = threading.Lock(), None
+    seen = {}
+
+    def next_tokens(model, ids, *, max_tokens):
+        seen["ids"], seen["max_tokens"] = ids, max_tokens
+        return torch.zeros(len(ids), max_tokens, dtype=torch.int64)
+
+    monkeypatch.setattr(cells, "_next_tokens", next_tokens)
+    units = [("clean one", "corrupt one", [1, 2]), "alone", ("clean two", "corrupt two")]
+    out = backend.InterpEngineBackend().plain(model, units, new_tokens=3)
+    prompts = ["clean one", "corrupt one", "alone", "clean two", "corrupt two"]
+    assert seen["ids"] == [model.tokenizer(p)["input_ids"] for p in prompts]
+    assert seen["max_tokens"] == 3 and out.shape == (5, 3)
+    catalog = layout.catalog("interp-engine-vllm")
+    assert catalog
+    for chosen in catalog.values():
+        assert chosen.options["extra_vllm_kwargs"] == {"enable_prefix_caching": False,
+                                                       "max_num_batched_tokens": 16384}, chosen.name

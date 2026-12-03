@@ -267,6 +267,7 @@ def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, 
     env = environment(name, job, output, gpu, root)
     record = {"backend": name, "experiment_id": experiment["id"], "project": project,
               "launcher": launcher, "status": "running", "source": source_identity(root),
+              "timed_lock": bool(env.get("ISB_TIMED_LOCK_PATH")),
               "cpuset": {"cpus": env["ISB_CPUSET_CPUS"], "mems": env.get("ISB_CPUSET_MEMS", "")}}
     write_json(output / "execution.json", record)
     print(f"[run] {name} / {experiment['spec']['name']} → {output}", flush=True)
@@ -378,7 +379,7 @@ def run_session(name, items, session_dir, *, gpu="0", timeout=1800, root=ROOT, l
     for _, experiment, output in items:
         rec = {"backend": name, "experiment_id": experiment["id"], "project": project,
                "session_size": len(items), "launcher": launcher, "status": "running",
-               "source": initial_source,
+               "source": initial_source, "timed_lock": bool(env.get("ISB_TIMED_LOCK_PATH")),
                "cpuset": {"cpus": env["ISB_CPUSET_CPUS"], "mems": env.get("ISB_CPUSET_MEMS", "")}}
         write_json(output / "execution.json", rec)
         records.append(rec)

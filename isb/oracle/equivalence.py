@@ -13,6 +13,8 @@ diagnostic only (logit scale is not itself a correctness signal), never a gate.
 """
 from __future__ import annotations
 
+REDUCE_CHUNK = 4_000_000        # elements per float64 slice in `compare_tensors`
+
 
 def compare(ref, got) -> dict:
     import torch
@@ -66,28 +68,38 @@ def compare_tensors(ref, got, *, atol: float = 1e-4) -> dict:
     }
     if ref is None or got is None:
         return miss
-    r = ref.float()
-    g = got.float()
+    r, g = ref, got
     if r.shape != g.shape and r.squeeze().shape == g.squeeze().shape:
         r, g = r.squeeze(), g.squeeze()
     if tuple(r.shape) != tuple(g.shape):
         return {**miss, "has_ref": True}
-    if not bool(torch.isfinite(r).all() and torch.isfinite(g).all()):
-        return {**miss, "shape_match": True, "has_ref": True}
 
+    # Sums in float64 over slices: a float32 sum over 10^8 elements drifts enough to report a
+    # cosine above 1, and a float64 copy of a whole harvest would not fit beside it.
     rf = r.reshape(-1)
     gf = g.reshape(-1)
-    diff = rf - gf
-    max_abs = diff.abs().max().item() if diff.numel() else 0.0
-    ref_norm = rf.norm().item()
-    got_norm = gf.norm().item()
+    dot = ref_sq = got_sq = diff_sq = max_abs = 0.0
+    for start in range(0, rf.numel(), REDUCE_CHUNK):
+        a = rf[start:start + REDUCE_CHUNK].double()
+        b = gf[start:start + REDUCE_CHUNK].double()
+        if not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
+            return {**miss, "shape_match": True, "has_ref": True}
+        diff = a - b
+        dot += torch.dot(a, b).item()
+        ref_sq += torch.dot(a, a).item()
+        got_sq += torch.dot(b, b).item()
+        diff_sq += torch.dot(diff, diff).item()
+        max_abs = max(max_abs, diff.abs().max().item())
+    ref_norm = ref_sq ** 0.5
+    got_norm = got_sq ** 0.5
     if ref_norm <= atol and got_norm <= atol:
         cos_sim = 1.0
         rel_l2 = 0.0
     else:
-        denom = max(ref_norm * got_norm, 1e-30)
-        cos_sim = float(torch.dot(rf, gf).item() / denom)
-        rel_l2 = float(diff.norm().item() / max(ref_norm, atol))
+        # the root of the product: exactly `dot` when the two tensors are the same
+        denom = max((ref_sq * got_sq) ** 0.5, 1e-30)
+        cos_sim = min(1.0, max(-1.0, dot / denom))
+        rel_l2 = float(diff_sq ** 0.5 / max(ref_norm, atol))
     return {
         "shape_match": True, "cosine_sim": cos_sim, "rel_l2": rel_l2,
         "max_abs": max_abs, "has_ref": True,

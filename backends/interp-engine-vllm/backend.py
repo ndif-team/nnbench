@@ -95,7 +95,7 @@ class InterpEngineBackend(Backend):
         from .cells import _ids, _next_tokens
 
         clear_global_steering(model)
-        return _next_tokens(model, _ids(model, units), max_tokens=new_tokens)
+        return _next_tokens(model, _ids(model, prompts_of(units)), max_tokens=new_tokens)
 
     def reset_experiment(self, model) -> None:
         with contextlib.suppress(Exception):

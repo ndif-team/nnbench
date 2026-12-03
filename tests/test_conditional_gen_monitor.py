@@ -174,8 +174,12 @@ class _FakeHF:
     def last(self, t):
         return t[:, -1, :]
 
+    def __init__(self):
+        self.batches = []
+
     def generate(self, model, prompts, step, *, new_tokens, bounded=True, keep_dtype=False,
                  tokens=False):
+        self.batches.append(list(prompts))
         score = torch.tensor([float(len(p)) for p in prompts])
         rows = []
         for k in range(new_tokens):
@@ -204,3 +208,27 @@ def test_hf_cell_calibrates_then_steers_the_flagged_half():
     steered = (out != 1).any(-1)                             # [steps, B]
     assert int(steered[0].sum()) == len(units) // 2          # half the batch fires at every step
     assert torch.equal(steered[0], steered[1])
+
+
+def test_hf_calibration_runs_in_chunks_and_keeps_the_prompt_order():
+    from isb.methodologies import conditional_gen_monitor as monitor
+    from isb.methodologies.registry import CELLS
+    from isb.profiles import ModelProfile
+
+    profile = ModelProfile("probe", "body.stages", "body.out_norm", head_path="readout",
+                           residual_denotation={"hf": "plain", "vllm": "fused"})
+    cell = CELLS[("conditional_gen_monitor", "*", "hf")]
+    be, model = _FakeHF(), _Model()
+    n = 2 * monitor.HF_CALIBRATION_BATCH + 8                     # two full chunks and a short one
+    prompts, _ = load_data(DataRef("counterfact", n))
+    cell(be, model, profile, prompts[:1], probe_layer=0, layer=2, new_tokens=2, alpha=1.0,
+         trigger_rate=0.5, calibrate_on=f"counterfact:{n}")
+    calibration = be.batches[:-1]                                # the last call is the cell's own
+    assert [len(batch) for batch in calibration] == [16, 16, 8]
+    assert [p for batch in calibration for p in batch] == list(prompts)
+    # the threshold is the split of every prompt's peak: the fake's row is the prompt's length
+    # along e_0, which the probe scores
+    key = (0, "probe", " Rome", 0.5, 2, "plain", f"counterfact:{n}")
+    lengths = torch.tensor([float(len(p)) for p in prompts])
+    expected = monitor.split_threshold(lengths * probe_vector(D)[0], 0.5)
+    assert monitor.per_model(monitor._THRESHOLDS, be, model)[key] == expected

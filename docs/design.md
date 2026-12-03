@@ -1577,10 +1577,12 @@ cell, `activation_harvest`. Its capture sites are fixed at engine load: the work
 V1 worker, suppresses its self-attach and calls `attach_config` with the `LayerSelection` covering
 the layers the case harvests (the stream after layer L is DMI's `resid_pre` at L + 1, after the last
 layer its `resid_final`), so `engine_signature` splits sessions by harvested layers. DMI persists
-only through ClickHouse, so each engine starts a local ClickHouse server with its data under
-`/dev/shm` and stops it at teardown. The timed call ends once every request's rows have landed in
+only through ClickHouse, so each engine starts a local ClickHouse server and stops it at teardown.
+Its data directory is made under `ISB_DMI_SCRATCH` when set, else under the job's `/output` mount
+(the run directory's disk), else under `/dev/shm`, and is removed when the server stops. The timed call ends once every request's rows have landed in
 ClickHouse, where DMI leaves them for a user, and returns an `Exported` result; the select and
-decode run when the harness reads it back, and `discard_exports` truncates the table after that.
+decode run when the harness reads it back, and `discard_exports` truncates the table after that
+(`TRUNCATE ... SYNC`, which frees the dropped parts at once).
 Its TP config turns off vLLM's FlashInfer allreduce + RMSNorm fusion
 (`compilation_config.pass_config.fuse_allreduce_rms: false`): DMI enables an unsharded hook on TP
 rank 0 only, so with the fusion on, the ranks compile different collectives for the hooked layer and
@@ -1847,7 +1849,8 @@ to the engine, so open-loop queueing before that is in `request_ms` only.
 multi-rank job takes the host lock and publishes each timed block through a gate file named by
 the job's `MASTER_PORT`; the other ranks wait at the gate on the host CPU, so no rank runs timed
 work and no collective waits while another job holds the lock. A block ends with a rank barrier
-before rank 0 releases the lock. The launcher refuses a lock path that is a directory.
+before rank 0 releases the lock. The launcher refuses a lock path that is a directory, and
+records in each job's `execution.json` whether the lock was on (`timed_lock`).
 
 ### 12.18 Latency breakdown and run audit (2026-10-26 to 2026-10-29)
 
