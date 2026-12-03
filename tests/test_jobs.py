@@ -407,3 +407,117 @@ def test_job_refuses_a_gpu_another_process_holds(tmp_path, fake_docker, monkeypa
     record = local.run_job("third-party/default", tmp_path / "job", experiment, tmp_path / "output", root=tmp_path)
     assert record["status"] == "failed" and "pid 4242 python" in record["error"]
     assert not any("run" in cmd for cmd in calls)            # never launched
+
+
+# ---- NUMA placement and the timed-run lock ------------------------------------------------------
+
+def _two_socket(gpus_per_node=4, cores_per_node=48):
+    """A two-node host numbered as a p5.48xlarge is: node n holds cores n*48.., each core's second
+    hardware thread 96 above it, and GPUs n*4.. ."""
+    total = 2 * cores_per_node
+    return {"cores": {n: [(c, c + total) for c in range(n * cores_per_node, (n + 1) * cores_per_node)]
+                      for n in (0, 1)},
+            "gpus": {g: g // gpus_per_node for g in range(2 * gpus_per_node)}}
+
+
+def test_numa_placement_confines_a_job_to_its_gpus_node():
+    from isb.jobs.local import numa_placement
+
+    host = _two_socket()
+    assert numa_placement([str(g) for g in range(8)], host) == ("0-191", "0-1")
+    assert numa_placement(["0", "1", "2", "3"], host) == ("0-47,96-143", "0")
+    assert numa_placement(["4", "5", "6", "7"], host) == ("48-95,144-191", "1")
+    # one or two GPUs: 12 cores and their 12 sibling threads per GPU, never shared between GPUs
+    assert numa_placement(["0"], host) == ("0-11,96-107", "0")
+    assert numa_placement(["1"], host) == ("12-23,108-119", "0")
+    assert numa_placement(["6"], host) == ("72-83,168-179", "1")
+    assert numa_placement(["2", "3"], host) == ("24-47,120-143", "0")
+    assert numa_placement(["3", "4"], host) == ("36-59,132-155", "0-1")
+    # the slot follows the host's own shape: two GPUs and eight cores per node
+    small = _two_socket(gpus_per_node=2, cores_per_node=8)
+    assert numa_placement(["1"], small) == ("4-7,20-23", "0")
+    assert numa_placement(["2", "3"], small) == ("8-15,24-31", "1")
+    # an unknown topology, GPU or GPU name confines nothing
+    assert numa_placement(["0"], {"cores": {}, "gpus": {}}) == ("", "")
+    assert numa_placement(["9"], host) == ("", "") and numa_placement(["GPU-uuid"], host) == ("", "")
+
+
+def test_host_topology_reads_sysfs_and_is_none_without_it(tmp_path, monkeypatch):
+    import subprocess
+
+    from isb.jobs import local
+
+    assert local.host_topology(tmp_path) is None                    # no NUMA nodes
+    for node, cpus in ((0, "0-1,4-5"), (1, "2-3,6-7")):
+        directory = tmp_path / f"devices/system/node/node{node}"
+        directory.mkdir(parents=True)
+        (directory / "cpulist").write_text(cpus + "\n")
+    for cpu in range(8):
+        topology = tmp_path / f"devices/system/cpu/cpu{cpu}/topology"
+        topology.mkdir(parents=True)
+        (topology / "thread_siblings_list").write_text(f"{cpu % 4},{cpu % 4 + 4}\n")
+    for bus, node in (("0000:10:00.0", 0), ("0000:a0:00.0", 1)):
+        device = tmp_path / "bus/pci/devices" / bus
+        device.mkdir(parents=True)
+        (device / "numa_node").write_text(f"{node}\n")
+    listed = "0, 00000000:10:00.0\n1, 00000000:A0:00.0\n"
+    monkeypatch.setattr(local.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, stdout=listed, stderr=""))
+    host = local.host_topology(tmp_path)
+    assert host == {"cores": {0: [(0, 4), (1, 5)], 1: [(2, 6), (3, 7)]}, "gpus": {0: 0, 1: 1}}
+    assert local.numa_placement(["1"], host) == ("2-3,6-7", "1")
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("nvidia-smi")
+    monkeypatch.setattr(local.subprocess, "run", missing)
+    assert local.host_topology(tmp_path) is None
+
+def test_the_job_environment_carries_the_placement_and_the_lock(tmp_path, monkeypatch):
+    from isb.jobs import local
+
+    monkeypatch.setattr(local, "numa_placement", lambda gpus: ("0-11,96-107", "0"))
+    monkeypatch.delenv("ISB_CPUSET_CPUS", raising=False)
+    monkeypatch.delenv("ISB_TIMED_LOCK", raising=False)
+    env = local.environment("vllm-plain/default", tmp_path / "j", tmp_path / "o", "0")
+    assert (env["ISB_CPUSET_CPUS"], env["ISB_CPUSET_MEMS"]) == ("0-11,96-107", "0")
+    assert "ISB_TIMED_LOCK" not in env and "ISB_TIMED_LOCK_PATH" not in env
+    monkeypatch.setenv("ISB_CPUSET_CPUS", "")                       # the caller's choice stands
+    monkeypatch.setenv("ISB_TIMED_LOCK", str(tmp_path / "locks" / "timed.lock"))
+    env = local.environment("vllm-plain/default", tmp_path / "j", tmp_path / "o", "0")
+    assert env["ISB_CPUSET_CPUS"] == "" and (tmp_path / "locks" / "timed.lock").is_file()
+    assert env["ISB_TIMED_LOCK_PATH"] == "/run/isb-timed.lock"
+
+
+def test_timed_lock_is_exclusive_released_on_error_and_absent_when_unset(tmp_path, monkeypatch):
+    import fcntl
+
+    from isb.jobs.worker import timed_lock
+
+    path = tmp_path / "timed.lock"
+    path.touch()
+
+    def free():
+        with open(path) as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(other, fcntl.LOCK_UN)
+            return True
+
+    monkeypatch.delenv("ISB_TIMED_LOCK", raising=False)
+    monkeypatch.delenv("RANK", raising=False)
+    with timed_lock():
+        assert free()                                               # unset: no lock taken
+    monkeypatch.setenv("ISB_TIMED_LOCK", str(path))
+    with timed_lock():
+        assert not free()
+    assert free()
+    with pytest.raises(RuntimeError):
+        with timed_lock():
+            assert not free()
+            raise RuntimeError("a timed call failed")
+    assert free()                                                   # released by the failure
+    monkeypatch.setenv("RANK", "1")
+    with timed_lock():
+        assert free()                                               # only rank 0 holds it

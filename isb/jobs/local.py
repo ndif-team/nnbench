@@ -45,15 +45,107 @@ def gpu_list(gpu, count):
     return [str(int(gpu) + k) for k in range(count)]
 
 
+def _cpu_list(text):
+    """The CPU ids of a kernel list such as `0-47,96-143`."""
+    cpus = []
+    for part in text.strip().split(","):
+        low, _, high = part.partition("-")
+        cpus += range(int(low), int(high or low) + 1)
+    return cpus
+
+
+def _cpu_text(cpus):
+    """CPU ids as a kernel list, runs collapsed: `0-11,96-107`."""
+    runs = []
+    for cpu in sorted(set(cpus)):
+        if runs and cpu == runs[-1][1] + 1:
+            runs[-1][1] = cpu
+        else:
+            runs.append([cpu, cpu])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def host_topology(sys_root=Path("/sys")):
+    """The host's NUMA layout: `{"cores": {node: [(cpu, sibling, ...), ...]}, "gpus": {gpu index:
+    node}}`, each node's physical cores as tuples of their hardware threads in CPU order and each
+    GPU's node from its PCI device. None on a host without NUMA nodes, without nvidia-smi, or
+    whose GPUs report no node."""
+    try:
+        cores = {}
+        for node in sorted(sys_root.glob("devices/system/node/node[0-9]*")):
+            seen = set()
+            for cpu in _cpu_list((node / "cpulist").read_text()):
+                siblings = sys_root / f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+                seen.add(tuple(_cpu_list(siblings.read_text())))
+            cores[int(node.name[4:])] = sorted(seen)
+        listed = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id",
+                                 "--format=csv,noheader"], capture_output=True, text=True, timeout=15)
+        gpus = {}
+        for line in listed.stdout.strip().splitlines() if listed.returncode == 0 else ():
+            index, bus = (field.strip() for field in line.split(","))
+            # nvidia-smi prints an 8-digit PCI domain, sysfs a 4-digit one
+            device = sys_root / "bus/pci/devices" / bus.lower()[-12:] / "numa_node"
+            gpus[int(index)] = int(device.read_text())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not cores or not gpus or any(node not in cores for node in gpus.values()):
+        return None
+    return {"cores": cores, "gpus": gpus}
+
+
+def numa_placement(gpus, topology=None):
+    """The CPUs and memory nodes a job on host GPUs `gpus` is confined to, as `(cpuset_cpus,
+    cpuset_mems)` kernel lists. A job holding every GPU of each node it touches gets those nodes
+    whole. Any other job gets one slot per GPU: the GPU's node's physical cores split evenly
+    among that node's GPUs, with their hardware threads, so jobs on different GPUs never share a
+    core. `("", "")`, no confinement, when the topology is unknown or a GPU is not in it."""
+    topology = host_topology() if topology is None else topology
+    try:
+        wanted = [int(gpu) for gpu in gpus]
+    except ValueError:                  # a GPU named by UUID
+        return "", ""
+    if topology is None or any(gpu not in topology["gpus"] for gpu in wanted):
+        return "", ""
+    by_node = {}
+    for gpu, node in sorted(topology["gpus"].items()):
+        by_node.setdefault(node, []).append(gpu)
+    nodes = sorted({topology["gpus"][gpu] for gpu in wanted})
+    cpus = []
+    if all(set(by_node[node]) <= set(wanted) for node in nodes):
+        cores = [core for node in nodes for core in topology["cores"][node]]
+    else:
+        cores = []
+        for gpu in wanted:
+            node = topology["gpus"][gpu]
+            share = len(topology["cores"][node]) // len(by_node[node])
+            slot = by_node[node].index(gpu)
+            cores += topology["cores"][node][slot * share:(slot + 1) * share]
+    for core in cores:
+        cpus += core
+    return _cpu_text(cpus), _cpu_text(nodes)
+
+
 def environment(name, job, output, gpu, root=ROOT):
     """The job's Compose environment: the config's image, options, GPUs and ranks
-    (backends/README.md)."""
+    (backends/README.md), the CPUs its GPUs' NUMA placement confines it to (`numa_placement`;
+    an ISB_CPUSET_CPUS already in the environment, even empty, is kept), and, when ISB_TIMED_LOCK
+    names a host lock file, that file for the container to mount."""
     chosen = config(name, root)
-    return {**os.environ, "ISB_BACKEND": chosen.name, "ISB_IMAGE": chosen.tag,
-            "ISB_ENGINE_OPTIONS": json.dumps(chosen.options, separators=(",", ":")),
-            "ISB_GPUS": ",".join(gpu_list(gpu, chosen.gpus)), "ISB_RANKS": str(chosen.ranks),
-            "ISB_JOB_DIR": str(job.resolve()), "ISB_OUTPUT_DIR": str(output.resolve()),
-            "ISB_UID": str(os.getuid()), "ISB_GID": str(os.getgid())}
+    gpus = gpu_list(gpu, chosen.gpus)
+    env = {**os.environ, "ISB_BACKEND": chosen.name, "ISB_IMAGE": chosen.tag,
+           "ISB_ENGINE_OPTIONS": json.dumps(chosen.options, separators=(",", ":")),
+           "ISB_GPUS": ",".join(gpus), "ISB_RANKS": str(chosen.ranks),
+           "ISB_JOB_DIR": str(job.resolve()), "ISB_OUTPUT_DIR": str(output.resolve()),
+           "ISB_UID": str(os.getuid()), "ISB_GID": str(os.getgid())}
+    if "ISB_CPUSET_CPUS" not in env:
+        env["ISB_CPUSET_CPUS"], env["ISB_CPUSET_MEMS"] = numa_placement(gpus)
+    if env.get("ISB_TIMED_LOCK"):
+        lock = Path(env["ISB_TIMED_LOCK"]).resolve()
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        env["ISB_TIMED_LOCK"] = str(lock)
+        env["ISB_TIMED_LOCK_PATH"] = "/run/isb-timed.lock"      # where compose.yml mounts it
+    return env
 
 
 def configuration(name, root=ROOT, env=None):
@@ -169,7 +261,8 @@ def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, 
     command = compose(name, project, root)
     env = environment(name, job, output, gpu, root)
     record = {"backend": name, "experiment_id": experiment["id"], "project": project,
-              "launcher": launcher, "status": "running", "source": source_identity(root)}
+              "launcher": launcher, "status": "running", "source": source_identity(root),
+              "cpuset": {"cpus": env["ISB_CPUSET_CPUS"], "mems": env.get("ISB_CPUSET_MEMS", "")}}
     write_json(output / "execution.json", record)
     print(f"[run] {name} / {experiment['spec']['name']} → {output}", flush=True)
     try:

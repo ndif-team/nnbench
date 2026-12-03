@@ -127,6 +127,9 @@ writes `/output`. The host supplies these environment variables for Compose inte
 | `ISB_GPUS` | Comma-separated host GPU indices the job reserves |
 | `ISB_RANKS` | Processes per job (`torchrun` ranks when above 1) |
 | `ISB_UID`, `ISB_GID` | Invoking user, for output ownership |
+| `ISB_CPUSET_CPUS` | The CPUs the container is confined to (`cpuset:`), from the NUMA node of the job's GPUs (`isb/jobs/local.py`, `numa_placement`); empty for none. Set it yourself, even to empty, to override |
+| `ISB_CPUSET_MEMS` | The memory nodes of those CPUs, forwarded to the worker as a record. Compose has no memory-node key, so memory follows the CPUs by the kernel's local allocation |
+| `ISB_TIMED_LOCK` | Optional host lock file, mounted at `/run/isb-timed.lock` (`/dev/null` when unset). The worker holds an exclusive `flock` on it during each regime's timed calls (`ISB_TIMED_LOCK_PATH` is the path it sees), so timed calls of jobs sharing the file never overlap |
 
 Inputs are `experiment.json` and `inputs.jsonl`. The launcher resolves data once, records its exact
 bytes/checksum, and hashes the resolved spec, seed and inputs into the experiment identity. Tuple

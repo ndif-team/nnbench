@@ -9,7 +9,11 @@ services:
     user: "${ISB_UID:-1000}:${ISB_GID:-1000}"
     # ClickHouse keeps the captured rows under /dev/shm until the next call drops them (backend.py)
     shm_size: 32gb
+    cpuset: ${ISB_CPUSET_CPUS:-}
     environment:
+      TORCHINDUCTOR_COMPILE_THREADS: ${TORCHINDUCTOR_COMPILE_THREADS:-8}
+      ISB_CPUSET_MEMS: ${ISB_CPUSET_MEMS:-}
+      ISB_TIMED_LOCK: ${ISB_TIMED_LOCK_PATH:-}
       PYTHONPATH: /workspace
       PYTHONDONTWRITEBYTECODE: "1"
       USER: isb
@@ -29,6 +33,7 @@ services:
       ISB_WORKER_MEMORY: ${ISB_WORKER_MEMORY:-0}
     volumes:
       - ../..:/workspace:ro
+      - ${ISB_TIMED_LOCK:-/dev/null}:/run/isb-timed.lock
       - ${ISB_JOB_DIR:-../../runs/manual/job}:/job:ro
       - ${ISB_OUTPUT_DIR:-../../runs/manual/output}:/output
       - model-cache:/models
