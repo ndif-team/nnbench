@@ -171,3 +171,28 @@ def test_jacobian_cotangent_probes_one_output_dimension_per_copy():
     assert flat.shape == (5, 4) and flat[1:4, 3].all() and flat.sum() == 3
 
 
+
+
+def test_ultrachat_and_wikitext_raw_snapshots():
+    """The two pinned SOMNA feeds: 256 prompts each, in row order, the text kept whole."""
+    import json
+
+    root = Path(__file__).resolve().parents[1] / "data"
+    chat, _ = load_data(DataRef("ultrachat"))
+    items = json.load(open(root / "ultrachat" / "ultrachat.json"))["items"]
+    assert len(chat) == 256 and chat == [it["prompt"] for it in items]
+    assert [it["row_idx"] for it in items] == sorted(it["row_idx"] for it in items)
+    assert all(set(it) == {"row_idx", "prompt_id", "prompt"} and it["prompt"].strip() for it in items)
+    assert len({it["prompt_id"] for it in items}) == 256
+    assert load_data(DataRef("ultrachat", 16))[0] == chat[:16]
+
+    wiki, _ = load_data(DataRef("wikitext_raw"))
+    items = json.load(open(root / "wikitext_raw" / "wikitext_raw.json"))["items"]
+    assert len(wiki) == 256 and wiki == [it["prompt"] for it in items]
+    assert all(set(it) == {"row_idx", "prompt"} for it in items)
+    assert all(len(p) >= 400 and not p.startswith("=") and p == p.strip() for p in wiki)
+    assert max(map(len, wiki)) > 2000                     # uncropped: the long paragraphs stay long
+    assert unit_kind("ultrachat") == unit_kind("wikitext_raw") == "prompt"
+    # the sources registered before these keep their units
+    assert len(load_data(DataRef("wikitext"))[0]) == 256
+    assert max(map(len, load_data(DataRef("wikitext"))[0])) <= 300

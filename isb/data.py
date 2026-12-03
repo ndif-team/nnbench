@@ -109,6 +109,16 @@ def _wikitext():
     return load
 
 
+def _prompts(directory: str):
+    """A prompt snapshot `data/<directory>/<directory>.json`, its items' `prompt` fields in file
+    order (data/ultrachat/README.md, data/wikitext_raw/README.md)."""
+    def load(n=None):
+        path = f"data/{directory}/{directory}.json"
+        items = json.load(open(_DATA_DIR / directory / f"{directory}.json"))["items"]
+        return _first([it["prompt"] for it in items], n, path)
+    return load
+
+
 # characters per Llama-3 token on the wikitext snapshot (all 256 paragraphs: 75,917 characters,
 # 17,441 tokens), which sizes the long-context units below
 _WIKITEXT_CHARS_PER_TOKEN = 4.35
@@ -158,6 +168,8 @@ def _sources() -> dict:
     out["wikitext"] = Source("prompt", _wikitext())
     out["wikitext/16k"] = Source("prompt", _wikitext_long(16_000))
     out["wikitext/32k"] = Source("prompt", _wikitext_long(32_000))
+    out["ultrachat"] = Source("prompt", _prompts("ultrachat"))
+    out["wikitext_raw"] = Source("prompt", _prompts("wikitext_raw"))
     return out
 
 
