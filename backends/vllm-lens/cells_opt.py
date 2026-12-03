@@ -30,12 +30,13 @@ import torch.nn.functional as F
 
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
+from isb.methodologies.steering import resolve_token
 from isb.data import locate
 
 from .backend import clear_persistent_hooks
 from .cells import (
-    _autograd_unsupported, _generated_tokens, _in_order, _logits, _monitor, _read_last, _rows,
-    _steer_args, _steps, activation_harvest, activation_patching, attention_pattern,
+    _autograd_unsupported, _direction, _generated_tokens, _in_order, _logits, _monitor, _read_last,
+    _rows, _steer_args, _steps, activation_harvest, activation_patching, attention_pattern,
     conditional_gen_monitor as _monitor_base, das, gen_patching,
     gen_steering as _gen_steering_base, steering as _steering_base,
 )
@@ -322,16 +323,41 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
     return _persistent_write(model, units, key, lambda: steer["apply_hooks"])
 
 
+def _token_norm_fn(layer, direction, alpha):
+    """Per-token norm-scaled steer as a persistent Hook, avoiding per-request `SteeringVector`
+    RPCs on `AsyncLLM` (matches `_monitor_fn` and `SteeringVector(norm_match=True)`)."""
+    moved = []
+
+    def steer(ctx, h):
+        if ctx.layer_idx == layer:
+            if not moved:
+                moved.append(direction.to(device=h.device, dtype=h.dtype))
+            return h + (alpha * h.norm(dim=-1, keepdim=True)) * moved[0]
+        return None
+    return steer
+
+
 @cell("gen_steering", family="llama", backend="vllm_lens_opt")
 def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm", check=False):
-    """`cells.py`'s decode steering, using persistent hooks on offline `vllm.LLM` when
-    `scale_by="mean_norm"`."""
+    """`cells.py`'s decode steering, using persistent hooks on both offline `vllm.LLM` and
+    online `AsyncLLM` for `scale_by="mean_norm"` and `scale_by="token_norm"`."""
     layer = layer % model.n_layers
     scale = scale_by
-    if not (_can_persist_write(model) and alpha != 0 and scale == "mean_norm" and not check):
+    if not (_can_persist_write(model) and alpha != 0 and scale in ("mean_norm", "token_norm") and not check):
         return _gen_steering_base(be, model, units, layer=layer, target=target, alpha=alpha,
                                   new_tokens=new_tokens, scale_by=scale_by, check=check)
+    if scale == "token_norm":
+        from vllm_lens import Hook
+
+        direction = _direction(model, resolve_token(model.tokenizer, target))
+        key = ("gen_steering_token_norm", target, layer, alpha)
+        tokens = _persistent_write(
+            model, units, key,
+            lambda: [Hook(fn=_token_norm_fn(layer, direction, alpha), layer_indices=[layer])],
+            new_tokens=new_tokens,
+        )
+        return tokens.t().unsqueeze(-1)
     steer = _steer_args(be, model, units, [layer], target, alpha, scale)
     key = ("gen_steering_mean_norm", target, layer, alpha)
     tokens = _persistent_write(model, units, key, lambda: steer["apply_hooks"],

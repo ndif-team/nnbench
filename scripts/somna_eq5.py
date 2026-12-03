@@ -192,17 +192,18 @@ def _direction(spec, tokenizer):
 
 def _install_steer(model, layers, vector):
     """The W1 template: `vector` added in place to the fused stream after each of `layers`, at
-    the prefill and every decode step, installed on the engine under EDIT (batched template)."""
+    the prefill and every decode step, installed on the engine under EDIT (pure single-request)."""
     import types
 
     targets = [model.model.layers[i] for i in layers]
     held = types.SimpleNamespace(v=vector, moved=None)
-    with model.edit(name=EDIT, batched=True) as (tracer, edit):
-        for block in targets:
-            out = block.output
-            if held.moved is None or held.moved.device != out[0].device or held.moved.dtype != out[0].dtype:
-                held.moved = held.v.to(device=out[0].device, dtype=out[0].dtype)
-            out[0][:] += held.moved
+    with model.edit(name=EDIT) as (tracer, edit):
+        for _ in tracer.all():
+            for block in targets:
+                out = block.output
+                if held.moved is None or held.moved.device != out[0].device or held.moved.dtype != out[0].dtype:
+                    held.moved = held.v.to(device=out[0].device, dtype=out[0].dtype)
+                out[0].add_(held.moved)
     return edit
 
 

@@ -697,23 +697,47 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
 
 @cell("attention_slice", family="llama", backend="vllm_lens")
 def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
-    """The attention-pattern cell's read at one layer (`output_qk`, replayed on the client by
-    `vllm_lens.attention.attention_patterns` as `(n_heads, n_prompt, n_prompt)`), then head
-    `head`'s last-query row over the last `window` keys, `[B, window]`: the replay returns whole
-    patterns, so the slice is taken on the client. `export=False` is the plain request's token."""
+    """The attention-pattern cell's read at one layer (`output_qk`), reconstructed ONLY for head
+    `head`'s last query via vLLM-Lens's own exported `vllm_lens.attention.compute_attention_weights`
+    (O(T) instead of O(H * T^2) full `[n_heads, T, T]` materialization), then sliced to the last
+    `window` keys, `[B, window]`. `export=False` is the plain request's token."""
     if not export:
         return _generated_tokens(model, units)
     if not _QK:
         raise Unsupported(_NO_QK)
     from vllm import SamplingParams
-    from vllm_lens.attention import attention_patterns
+    from vllm_lens.attention import compute_attention_weights
 
     clear_persistent_hooks(model)
     at = layer % model.n_layers
     params = SamplingParams(max_tokens=1, min_tokens=1, **_GREEDY, extra_args={"output_qk": [at]})
     outs = model.llm.generate(list(units), params, use_tqdm=False)
-    return torch.stack([window_slice(attention_patterns(out.activations, layer=at)[head, -1],
-                                     window) for out in outs])
+    rows = []
+    for out in outs:
+        acts = out.activations
+        i = list(acts["qk_layers"]).index(at)
+        q, k, meta = acts["attn_q"][i], acts["attn_k"][i], acts["qk_meta"][i]
+        if meta.get("use_alibi_sqrt"):
+            raise NotImplementedError(
+                "use_alibi_sqrt models are not supported by the offline replay"
+            )
+        kv_head = head // (q.shape[1] // k.shape[1])
+        sw = meta.get("sliding_window") or (-1, -1)
+        alibi = meta.get("alibi_slopes")
+        sinks = meta.get("sinks")
+        w = compute_attention_weights(
+            q[-1:, head:head + 1, :],
+            k[:, kv_head:kv_head + 1, :],
+            scale=float(meta["scale"]),
+            causal=True,
+            q_start=q.shape[0] - 1,
+            sliding_window=(int(sw[0]), int(sw[1])),
+            logits_soft_cap=float(meta.get("logits_soft_cap") or 0.0),
+            alibi_slopes=None if alibi is None else alibi[head:head + 1],
+            sinks=None if sinks is None else sinks[head:head + 1],
+        )[0, 0]
+        rows.append(window_slice(w, window))
+    return torch.stack(rows)
 
 
 def _captured(model, prompts, layers, max_tokens, export):

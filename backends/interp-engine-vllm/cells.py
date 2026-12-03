@@ -39,6 +39,16 @@ from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import resolve_token
 from isb.data import locate
 
+from .backend import clear_global_steering
+
+
+def _ensure_global_steer(model, key, specs) -> None:
+    """Install `specs` once via `set_steering` for homogeneous steered calls (0 per-request RPCs)."""
+    with model.steer_lock:
+        if model.global_steer_key != key:
+            model.engine.runner.run(model.engine.model.set_steering(specs))
+            model.global_steer_key = key
+
 
 # Whether the installed release has `steer()` blocks, `NormScaledAddSpec` and `capture(rows=)`.
 _BLOCKS = tuple(map(int, metadata.version("interp-engine").split(".")[:2])) >= (1, 13)
@@ -117,19 +127,37 @@ def _decode_chunked(rows, decode):
                       for part in rows.split(chunk, dim=1)], dim=1)
 
 
+async def _lens_top1(engine, ids, layers):
+    """One request's top-1 token at every layer of its last prompt position, `[n_layers, 1]`:
+    `generate_with_lens` read from the last prompt position (`skip_before`) with nothing generated,
+    the documented lens serving path, which reads out in the worker where the rows were captured."""
+    from interp_engine.api import LensSpec
+
+    steps = [step async for step in engine.generate_with_lens(
+        ids, [LensSpec(list(layers))], top_n=1, max_tokens=0, skip_before=len(ids) - 1)]
+    if len(steps) != 1:
+        raise RuntimeError(f"a last-position lens read returned {len(steps)} positions")
+    return steps[0].top_ids[0]
+
+
 @cell("logit_lens", family="llama", backend="interp_engine")
 def logit_lens(be, model, units, *, layers="all", check=False):
-    """Each layer's `resid_post` at every prompt's last token, captured once per prompt and decoded
-    in the worker, at most READOUT_ROW_BUDGET rows per call. A timed call uses
-    `decode_residuals_topk(..., top_n=1)`, which interp-engine recommends for lens serving because
-    only top-k ids cross `collective_rpc`, and returns `[n_layers, B, 1]`; a check call returns the
-    full `[n_layers, B, vocab]` logits in fp32 via `decode_residuals`."""
+    """Each layer's `resid_post` at every prompt's last token decoded in the worker. A timed call
+    uses `generate_with_lens` (`interp_engine.api.LensSpec`) on 1.13+ so residuals are projected
+    in-worker without shipping `[n_layers, d]` out and back over `collective_rpc`, returning
+    `[n_layers, B, 1]`; a check call returns the full `[n_layers, B, vocab]` logits in fp32 via
+    `decode_residuals`."""
     n = model.n_layers
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
-    rows = _rows(model, _ids(model, units), idx)                               # [n_layers, B, d]
+    ids = _ids(model, units)
+    engine = model.engine.model
+    if not check and _BLOCKS:
+        read = sorted(set(idx))                               # a LensSpec's layers ascend, once each
+        tops = _gather(model, [_lens_top1(engine, row, read) for row in ids])   # [n_read, 1] each
+        return torch.stack(tops, dim=1)[[read.index(i) for i in idx]]
+    rows = _rows(model, ids, idx)                                               # [n_layers, B, d]
     if check:
         return _decode_chunked(rows, lambda flat: model.engine.decode_residuals(flat).float())
-    engine = model.engine.model
     return _decode_chunked(rows, lambda flat: model.engine.runner.run(
         engine.decode_residuals_topk(flat, top_n=1))[0])
 
@@ -291,15 +319,17 @@ def _lens_steer(model, ids, *, layer, direction, alpha):
 
 def _lens_steered_tokens(model, ids, *, layer, direction, alpha, max_tokens=1):
     """Each prompt's greedy tokens under the lens's steer (`_lens_steer`), `[B, max_tokens]`
-    int64. From 1.13 the requests are `generate_steps` inside the block, as interp-engine's server
-    runs a steered generation (interp_engine/server/app.py, `generate`). 1.12.0 takes the lens
-    steer per request only on the capture methods (vllm_backend.py, `set_lens_intervention`: "The
-    server path uses per-request lens registration inside capture_generation"), so each request is
-    a `capture_generation` naming no point (`_assert_points_captured`: "An empty request list
-    checks nothing") and the tokens are read off its completion output."""
+    int64. On 1.13+ installs the homogeneous write once via `set_steering` (`op="norm_scaled_add"`,
+    0 per-request RPCs, matching SOMNA `model.edit` and vLLM-Lens persistent hooks) and runs
+    concurrent `generate_steps` requests against it."""
+    if _BLOCKS:
+        strength, cap = float(alpha), 2.0 * abs(float(alpha))
+        key = ("norm_scaled_add", layer, id(direction), strength)
+        specs = [{"layer": layer, "point": "resid_post", "op": "norm_scaled_add",
+                  "vector": direction.tolist(), "coeff": strength, "max_fraction": cap}]
+        _ensure_global_steer(model, key, specs)
+        return _next_tokens(model, ids, max_tokens=max_tokens)
     with _lens_steer(model, ids, layer=layer, direction=direction, alpha=alpha) as extra:
-        if _BLOCKS:
-            return _next_tokens(model, ids, max_tokens=max_tokens)
         engine = model.engine.model
         results = _gather(model, [engine.capture_generation(row, [], max_tokens=max_tokens,
                                                             temperature=0.0, **kw)
@@ -314,6 +344,7 @@ def _lens_steered_logits(model, ids, *, layer, direction, alpha, max_tokens):
     `decode_residuals`. [max_tokens, B, vocab]"""
     from interp_engine import to_address
 
+    clear_global_steering(model)
     point = f"resid_post.{model.n_layers - 1}"
     engine = model.engine.model
     steer = (_lens_steer(model, ids, layer=layer, direction=direction, alpha=alpha) if alpha != 0
@@ -358,6 +389,7 @@ def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="
         raise ValueError(f"steer layer {layer} is the read-out layer; pick layer < {last}")
     ids = _ids(model, units)
     if alpha == 0:
+        clear_global_steering(model)
         return _final_logits(model, ids) if check else _next_tokens(model, ids)
     direction = _direction(model, resolve_token(model.tokenizer, target))
     if scale_by == "token_norm":
@@ -365,6 +397,7 @@ def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="
             return _lens_steered_logits(model, ids, layer=layer, direction=direction, alpha=alpha,
                                         max_tokens=1)[0]
         return _lens_steered_tokens(model, ids, layer=layer, direction=direction, alpha=alpha)
+    clear_global_steering(model)
     specs = _mean_norm_specs(model, ids, layer=layer, direction=direction, alpha=alpha)
     return _final_logits(model, ids, specs) if check else _next_tokens(model, ids, specs)
 
@@ -379,6 +412,7 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
     layer = layer % model.n_layers
     ids = _ids(model, units)
     if alpha == 0:
+        clear_global_steering(model)
         if check:
             return _lens_steered_logits(model, ids, layer=layer, direction=None, alpha=0,
                                         max_tokens=new_tokens)

@@ -31,6 +31,7 @@ import types
 
 import torch
 
+from isb.backends.nnsight_ops import ArgmaxCpu, ProbeGate, SteerOp, SumLast, SumLastCpu, TokenGate
 from isb.methodologies.conditional_gen_monitor import (calibrated_threshold, check_monitor,
                                                        probe_vector)
 from isb.methodologies.readout import checkpoint_direction, checkpoint_of
@@ -61,30 +62,32 @@ def _steps(rows, new_tokens):
 
 @cell("logit_lens", family="llama", backend="nnsight_opt")
 def logit_lens(be, model, units, *, layers="all", check=False):
-    """Each layer's last-token fused stream through the final norm and `logits_processor`, one
-    layer at a time so a coalesced readout holds `[B, vocab]` for one layer: timed, the top-1 id
-    per layer; checked, the logits copied to host memory as each layer is read."""
+    """Each layer's last-token fused stream through the final norm and `logits_processor`.
+    With `attach=True` (default), collects last-token fused rows across layers and runs
+    16-layer chunked coalesced `norm -> logits_processor -> ArgmaxCpu` once after the final
+    layer (fair parity with vLLM-Lens and interp-engine, pure single-request code); with
+    `attach=False` (EQ2 inline-op control), unembeds inline one layer at a time."""
     blocks = model.model.layers
     n = len(blocks)
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
-    batched = be.batched
-    key = ("logit_lens", tuple(idx), check, batched)
+    attach = be.attach
+    key = ("logit_lens", tuple(idx), check, attach)
     if not _ensure(be, key):
         norm, head = model.model.norm, model.lm_head
-        if batched:
-            with model.edit(name=EDIT, batched=True) as (tracer, edit):
-                batch = tracer.batch
-                rows, chunk = [], []
-                for k, i in enumerate(idx):
+        if attach:
+            sum_last = be.ensure_attached(model, ("sum_last",), SumLast, rows="token")
+            argmax_cpu = be.ensure_attached(model, ("argmax_cpu",), ArgmaxCpu, rows="token")
+            with model.edit(name=EDIT) as (tracer, edit):
+                h_rows = []
+                for i in idx:
                     out = blocks[i].output
-                    chunk.append(out[0][batch.ends] + out[1][batch.ends])       # [B, d], newest rows
-                    if len(chunk) == LENS_CHUNK or k == len(idx) - 1:
-                        logits = model.logits_processor(head, norm(torch.cat(chunk)))
-                        logits = logits.view(len(chunk), batch.size, -1)        # [k, B, vocab]
-                        rows.append(logits.cpu() if check else logits.argmax(-1, keepdim=True))
-                        del logits                              # free the chunk's vocab logits
-                        chunk = []
-                batch.save("lens", torch.cat(rows).cpu(), dim=1)    # each: [n_layers, vocab] or [n_layers, 1]
+                    h_rows.append(sum_last(out[0][-1:], out[1][-1:]))
+                chunks = []
+                for s in range(0, len(h_rows), LENS_CHUNK):
+                    logits = model.logits_processor(head, norm(torch.cat(h_rows[s:s + LENS_CHUNK])))
+                    chunks.append(logits.cpu() if check else argmax_cpu(logits))
+                    del logits
+                lens = torch.cat(chunks).save()                     # [n_layers, vocab] or [n_layers, 1]
         else:
             with model.edit(name=EDIT) as (tracer, edit):
                 rows = []
@@ -141,57 +144,32 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
     n = len(blocks)
     idx = None if read is None else tuple(i % n for i in read)
     exporting = be.export_dir is not None and not check
-    batched = be.batched
-    key = ("activation_harvest", layer, idx, exporting, batched)
+    key = ("activation_harvest", layer, idx, exporting)
     if exporting:
         if not _ensure(be, key):
-            if batched:
-                with model.edit(name=EDIT, batched=True) as (tracer, edit):
-                    batch = tracer.batch                # one write per layer for the step's requests
-                    if idx is None:
-                        batch.save("acts", batch.export(blocks[layer % n], lambda out: out[0] + out[1]))
-                    else:
-                        handles = []
-                        for i in idx:
-                            handles.append(batch.export(blocks[i], lambda out: out[0] + out[1]))
-                        batch.save("acts", {rid: [h[rid] for h in handles] for rid in batch.req_ids})
-            else:
-                with model.edit(name=EDIT) as (tracer, edit):
-                    if idx is None:
-                        acts = nnsight.save(blocks[layer % n].export(lambda out: out[0] + out[1]))
-                    else:
-                        handles = []
-                        for i in idx:
-                            handles.append(blocks[i].export(lambda out: out[0] + out[1]))
-                        acts = nnsight.save(handles)
+            with model.edit(name=EDIT) as (tracer, edit):
+                if idx is None:
+                    acts = nnsight.save(blocks[layer % n].export(lambda out: out[0] + out[1]))
+                else:
+                    handles = []
+                    for i in idx:
+                        handles.append(blocks[i].export(lambda out: out[0] + out[1]))
+                    acts = nnsight.save(handles)
             be.remember_edit(key, edit)
         saves = be.run_edit(model, units)
         be.export_flush(model)
         return exported_rows([s["acts"] for s in saves], be.export_dir, layered=idx is not None)
     if not _ensure(be, key):
-        if batched:
-            with model.edit(name=EDIT, batched=True) as (tracer, edit):
-                batch = tracer.batch
-                if idx is None:
-                    out = blocks[layer % n].output
-                    batch.save_spans("acts", (out[0] + out[1]).cpu())              # each [tokens, d]
-                else:
-                    rows = []
-                    for i in idx:
-                        out = blocks[i].output                  # one read of each layer, to host
-                        rows.append((out[0] + out[1]).cpu())
-                    batch.save_spans("acts", torch.stack(rows), dim=1)  # each [n_layers, tokens, d]
-        else:
-            with model.edit(name=EDIT) as (tracer, edit):
-                if idx is None:
-                    out = blocks[layer % n].output
-                    acts = (out[0] + out[1]).cpu().save()
-                else:
-                    rows = []
-                    for i in idx:
-                        out = blocks[i].output                  # one read of each layer, to host
-                        rows.append((out[0] + out[1]).cpu())
-                    acts = torch.stack(rows).save()
+        with model.edit(name=EDIT) as (tracer, edit):
+            if idx is None:
+                out = blocks[layer % n].output
+                acts = (out[0] + out[1]).cpu().save()
+            else:
+                rows = []
+                for i in idx:
+                    out = blocks[i].output                  # one read of each layer, to host
+                    rows.append((out[0] + out[1]).cpu())
+                acts = torch.stack(rows).save()
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units)
     if idx is None:
@@ -212,16 +190,17 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, bound="boun
     if not export:                  # the baseline: the plain generation, with no edit installed
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
-    batched = be.batched
-    key = ("gen_capture", layer, batched)
+    attach = be.attach
+    key = ("gen_capture", layer, attach)
     if not _ensure(be, key):
         block = model.model.layers[layer]
-        if batched:
-            with model.edit(name=EDIT, batched=True) as (tracer, edit):
-                batch = tracer.batch                        # the body runs once per step
-                out = block.output
-                newest = out[0][batch.ends] + out[1][batch.ends]               # [B, d]
-                batch.append("rows", newest.unsqueeze(1).cpu())                # each step: [1, d]
+        if attach:
+            sum_cpu = be.ensure_attached(model, ("sum_last_cpu",), SumLastCpu, rows="token")
+            with model.edit(name=EDIT) as (tracer, edit):
+                rows = nnsight.save([])
+                for _ in tracer.all():
+                    out = block.output
+                    rows.append(sum_cpu(out[0][-1:], out[1][-1:]))
         else:
             with model.edit(name=EDIT) as (tracer, edit):
                 rows = nnsight.save([])
@@ -290,36 +269,34 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
     if alpha == 0 and not check:
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
-    batched = be.batched
-    key = ("gen_steering", layer, target, alpha, scale_by, check, batched)
+    attach = be.attach
+    key = ("gen_steering", layer, target, alpha, scale_by, check, attach)
     if not _ensure(be, key):
         import nnsight
 
         unit = checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
         block = model.model.layers[layer]
-        if batched:
-            cache = types.SimpleNamespace(direction=None)   # rides to the worker; kept across steps there
-            with model.edit(name=EDIT, batched=True) as (tracer, edit):
-                batch = tracer.batch                        # the body runs once per step
-                if alpha != 0:
-                    out = block.output
-                    if cache.direction is None:
-                        cache.direction = unit.to(device=out[0].device, dtype=out[0].dtype)
-                    stream = out[0] + out[1]
-                    if scale_by == "mean_norm" and stream.shape[0] != batch.size:
-                        # a prefill: each request's mean over its own tokens, summed in fp32
-                        norms = stream.norm(dim=-1).float()
-                        sums = torch.zeros(batch.size, dtype=torch.float32, device=norms.device)
-                        sums.index_add_(0, batch.token_to_req, norms)
-                        counts = torch.tensor([n for _, n in batch.spans], dtype=torch.float32,
-                                              device=norms.device)
-                        scale = (sums / counts).to(stream.dtype)[batch.token_to_req].unsqueeze(-1)
-                    else:
-                        # one token per request (a decode step): its mean is its own norm
-                        scale = stream.norm(dim=-1, keepdim=True)
-                    out[0][:] += (alpha * scale) * cache.direction
+        if attach and alpha != 0:
+            dtype = model.lm_head.weight.dtype
+            steer_op = be.ensure_attached(
+                model, ("steer_op", target, float(alpha), str(dtype)),
+                lambda: SteerOp(unit.to(dtype=dtype), alpha), rows="token",
+            )
+            with model.edit(name=EDIT) as (tracer, edit):
                 if check:
-                    batch.append("rows", model.logits.unsqueeze(1).cpu())     # each step: [1, vocab]
+                    rows = nnsight.save([])
+                direction = None
+                for _ in tracer.all():
+                    out = block.output
+                    if scale_by == "mean_norm" and out[0].shape[0] > 1:
+                        if direction is None:
+                            direction = unit.to(device=out[0].device, dtype=out[0].dtype)
+                        stream = out[0] + out[1]
+                        out[0].add_((alpha * stream.norm(dim=-1).mean()) * direction)
+                    else:
+                        out[0].add_(steer_op(out[0], out[1]))
+                    if check:
+                        rows.append(model.logits[-1:].cpu())
         else:
             with model.edit(name=EDIT) as (tracer, edit):
                 if check:
@@ -398,37 +375,46 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
             trigger_rate, functools.partial(_monitor_peaks, be, model, probe_layer=probe_layer,
                                             condition=condition, probe=probe, token_id=token_id,
                                             new_tokens=new_tokens))
-    batched = be.batched
+    attach = be.attach
     key = ("conditional_gen_monitor", monitor, probe_layer, layer, condition, target, alpha, tau,
-           check, batched)
+           check, attach)
     if not _ensure(be, key):
         blocks = model.model.layers
         early, late = blocks[probe_layer], blocks[layer]
         norm, head = model.model.norm, model.lm_head
-        if batched:
-            cache = types.SimpleNamespace(probe=None, direction=None)  # kept on the worker across steps
-            with model.edit(name=EDIT, batched=True) as (tracer, edit):
-                batch = tracer.batch                        # the body runs once per step
-                if monitor:
-                    out = early.output
-                    rows = out[0][batch.ends] + out[1][batch.ends]        # newest fused-stream rows [B, d]
-                    if condition == "probe":
-                        if cache.probe is None:
-                            cache.probe = probe.to(device=rows.device)
-                        score = rows.float() @ cache.probe                   # [B]
-                    else:
-                        score = model.logits_processor(head, norm(rows))[:, token_id].float()
-                    fire = (score > tau).unsqueeze(-1)       # each request's branch, a mask on the device
-                    if bool(fire.any()):                     # as per request: no request fired, no read
-                        o = late.output
-                        if cache.direction is None:
-                            cache.direction = unit.to(device=o[0].device, dtype=o[0].dtype)
-                        stream = o[0][batch.ends] + o[1][batch.ends]
-                        step = fire.to(stream.dtype) * (alpha * stream.norm(dim=-1, keepdim=True)) * cache.direction
-                        o[0].index_add_(0, batch.ends, step)                 # newest rows, fired ones only
-                        (stream + step)[fire.squeeze(-1)].cpu()             # the monitor's log: fired rows
+        if attach and monitor:
+            dtype = model.lm_head.weight.dtype
+            steer_log_op = be.ensure_attached(
+                model, ("steer_log_op", target, float(alpha), str(dtype)),
+                lambda: SteerOp(unit.to(dtype=dtype), alpha, return_log=True), rows="token",
+            )
+            if condition == "probe":
+                gate_op = be.ensure_attached(
+                    model, ("probe_gate", int(probe.shape[0]), float(tau)),
+                    lambda: ProbeGate(probe, tau), rows="token",
+                )
+            else:
+                sum_last = be.ensure_attached(model, ("sum_last",), SumLast, rows="token")
+                gate_op = be.ensure_attached(
+                    model, ("token_gate", int(token_id), float(tau)),
+                    lambda: TokenGate(token_id, tau), rows="token",
+                )
+            with model.edit(name=EDIT) as (tracer, edit):
                 if check:
-                    batch.append("rows", model.logits.unsqueeze(1).cpu())     # each step: [1, vocab]
+                    rows = nnsight.save([])
+                for _ in tracer.all():                                # prefill and every decode step
+                    out = early.output
+                    if condition == "probe":
+                        fired = bool(gate_op(out[0][-1:], out[1][-1:])[0])
+                    else:
+                        logits = model.logits_processor(head, norm(sum_last(out[0][-1:], out[1][-1:])))
+                        fired = bool(gate_op(logits)[0])
+                    if fired:                                         # this request's own branch
+                        o = late.output
+                        delta, _log = steer_log_op(o[0][-1:], o[1][-1:])
+                        o[0][-1:].add_(delta)
+                    if check:
+                        rows.append(model.logits[-1:].cpu())
         else:
             with model.edit(name=EDIT) as (tracer, edit):
                 if check:

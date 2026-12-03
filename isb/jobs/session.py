@@ -134,6 +134,25 @@ def spec_static_points(spec):
     return "auto" if len(layers) == n else [f"resid_post.{i}" for i in layers]
 
 
+def spec_static_writes(spec):
+    """interp-engine's static write sites for a spec: only layers written by its tasks
+    (`[]` for read-only methodologies so idle Triton kernels are not baked into CUDA graphs)."""
+    params = [t.params for t in spec.tasks] + [spec.baseline.params]
+    if spec.effect is not None:
+        params += [spec.effect.baseline_params, spec.effect.perturbed_params]
+    n = spec.n_layers
+    if spec.methodology in ("logit_lens", "jacobian_lens", "residual_readout",
+                            "activation_harvest", "gen_capture"):
+        return []
+    if spec.methodology in ("steering", "gen_steering"):
+        written = [i for p in params if p.get("alpha", 1) != 0 for i in _listed(p)]
+    elif spec.methodology == "activation_patching":
+        written = [p["layer"] for p in params if "layer" in p]
+    else:
+        return [f"resid_post.{i}" for i in range(n)]
+    return [f"resid_post.{i % n}" for i in sorted({i % n for i in written})]
+
+
 def spec_harvest_layers(spec) -> list:
     """The layers (0-based, after the block) an activation-harvest spec copies off the device:
     each exporting row's `layers`, or its `layer`, wrapped to the model's depth; empty for any
@@ -203,7 +222,11 @@ def engine_signature(chosen: Config, spec, *, share: bool = True) -> tuple:
                 merged = resolve_transformer_lens_options(merged, spec)
             elif (chosen.system == "interp-engine-vllm"
                     and merged.get("static_points") == "spec"):
-                merged = {**merged, "static_points": spec_static_points(spec)}
+                merged = {
+                    **merged,
+                    "static_points": spec_static_points(spec),
+                    "static_writes": merged.get("static_writes", spec_static_writes(spec)),
+                }
             elif chosen.system == "vllm-lens":
                 # 1.3.0 installs sticky Q/K hooks on the first attention_pattern call.
                 extra["qk_hooks"] = spec.methodology == "attention_pattern"

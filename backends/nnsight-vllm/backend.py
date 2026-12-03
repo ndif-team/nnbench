@@ -4,8 +4,8 @@ runs its AsyncLLM with one request per unit; `opt` runs installed edits and plai
 (backend_opt.py, cells_opt.py), and `async-opt` runs them on the AsyncLLM engine.
 `coalesce: false` builds the engine with nnsight's site-level coalescing off
 (`NNSIGHT_VLLM_COALESCE=0`, which the engine's workers inherit): every module call a request makes
-runs for that request alone. `batched: true` (opt modes only) installs the cells' edits with
-`model.edit(batched=True)`: one worker per engine step over all the requests running the edit."""
+runs for that request alone. `attach: false` (opt modes only) keeps raw inline tensor ops instead
+of attached token-wise modules (`model.attach`), used as the EQ2 inline-op control."""
 import os
 
 from isb.backends.vllm_async import VLLMAsyncBackend
@@ -18,7 +18,7 @@ def create_backend(spec):
     params = merge_requirements(spec.vllm_kwargs, options())
     mode = params.pop("mode", "sync")
     coalesce = params.pop("coalesce", True)
-    batched = params.pop("batched", False)
+    attach = params.pop("attach", True)
     if not coalesce:
         os.environ["NNSIGHT_VLLM_COALESCE"] = "0"
     if mode in ("opt", "async-opt"):
@@ -26,12 +26,10 @@ def create_backend(spec):
 
         be, run = backend_opt.create(spec, params, engine="async" if mode == "async-opt" else "sync")
         be.coalesce = coalesce
-        be.batched = batched
+        be.attach = attach
         run.engine.params["coalesce"] = coalesce
-        run.engine.params["batched"] = batched
+        run.engine.params["attach"] = attach
         return be, run
-    if batched:
-        raise ValueError(f"batched: true installs the opt cells' edits; mode {mode!r} installs none")
     if mode == "async":
         cls = VLLMAsyncBackend
     elif mode == "sync":

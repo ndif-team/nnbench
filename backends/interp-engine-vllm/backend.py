@@ -5,6 +5,7 @@ methods are async and bound to one event loop; `sync_model` is its documented sy
 holding one loop for the model's life.
 """
 import contextlib
+import threading
 from dataclasses import dataclass, field
 from importlib import metadata
 
@@ -22,6 +23,16 @@ class EngineModel:
     n_layers: int
     maps: dict = field(default_factory=dict)      # J-lens transport maps, built once per model
     directions: dict = field(default_factory=dict)  # unit unembedding rows by token id, read once
+    steer_lock: threading.Lock = field(default_factory=threading.Lock)
+    global_steer_key: object = None
+
+
+def clear_global_steering(model) -> None:
+    """Release any process-global `set_steering` lease active on `model`."""
+    with model.steer_lock:
+        if model.global_steer_key is not None:
+            model.engine.runner.run(model.engine.model.clear_steering())
+            model.global_steer_key = None
 
 
 class InterpEngineBackend(Backend):
@@ -68,7 +79,13 @@ class InterpEngineBackend(Backend):
         issued concurrently on the facade's loop and checked for full `new_tokens` completion."""
         from .cells import _ids, _next_tokens
 
+        clear_global_steering(model)
         return _next_tokens(model, _ids(model, units), max_tokens=new_tokens)
+
+    def reset_experiment(self, model) -> None:
+        with contextlib.suppress(Exception):
+            clear_global_steering(model)
+        super().reset_experiment(model)
 
     def collective_rpc(self, model, method, args=()):
         """`AsyncLLM.collective_rpc` of the engine interp-engine builds, one result per rank: the
@@ -80,21 +97,21 @@ class InterpEngineBackend(Backend):
         return model.engine.runner.run(model.engine.model.engine.collective_rpc(method, args=args))
 
     def teardown(self, model) -> None:
+        with contextlib.suppress(Exception):
+            clear_global_steering(model)
         model.engine.shutdown()
 
 
 def create_backend(spec):
-    from isb.jobs.session import spec_static_points
+    from isb.jobs.session import spec_static_points, spec_static_writes
 
     params = merge_requirements(spec.vllm_kwargs, options())
     if params.get("static_points") == "spec":
-        # the sites this spec's cells read, as nnsight's `taps: auto` derives its own; write sites
-        # stay at every layer (a write delta is one row, load.py `static_writes`), so every steer
-        # the cells send has its site
+        # Scope both read taps and write sites to the spec's layers, symmetric with SOMNA's
+        # `spec_taps`: read-only specs pass `static_writes=[]` so idle Triton write kernels are
+        # not baked into every CUDA graph replay.
         params["static_points"] = spec_static_points(spec)
-        if params["static_points"] != "auto":
-            params.setdefault("static_writes",
-                              [f"resid_post.{i}" for i in range(spec.n_layers)])
+        params.setdefault("static_writes", spec_static_writes(spec))
     backend = InterpEngineBackend(**params)
     run = RunConfig(EngineConfig("vllm", mode="interp-engine", params={
         **params, "enforce_eager": backend.backend == "vllm",

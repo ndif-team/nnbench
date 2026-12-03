@@ -18,7 +18,7 @@ request per prompt, so concurrent and open-loop clients submit together. The cel
 cells_opt.py, registered for the `nnsight_opt` interface; backend.py hands both modes here.
 """
 import contextlib
-import inspect
+import threading
 
 from isb.backends.base import prompts_of
 from isb.backends.vllm_async import VLLMAsyncBackend
@@ -34,11 +34,13 @@ class _InstalledEdits:
     the engine call returns (the sync engine's value itself, the async engine's awaitable) and
     `_clear` takes one edit off the engine."""
     name = "nnsight_opt"
-    batched = False                     # the cells install with model.edit(batched=True) (backend.py)
+    attach = True                       # attach small token-wise nn.Module ops via model.attach
 
     def _setup(self, taps):
         self.taps = tuple(taps)
         self._edit = None               # (key, handle) of the edit installed on the engine
+        self._attached = {}             # key -> attached Envoy on the currently loaded model
+        self._attach_lock = threading.Lock()
 
     def _model_kwargs(self) -> dict:
         kw = self._engine_kwargs()
@@ -48,12 +50,19 @@ class _InstalledEdits:
             kw["taps"] = list(self.taps)
         return kw
 
-    def _check_batched(self, model) -> None:
-        """Refuse `batched: true` on an nnsight whose `model.edit` takes no `batched`, before
-        `_install_on_loop` wraps it."""
-        if self.batched and "batched" not in inspect.signature(model.edit).parameters:
-            raise RuntimeError("batched: true needs model.edit(batched=...), which this nnsight "
-                               "does not have")
+    def ensure_attached(self, model, key, build_fn, *, rows="token"):
+        """Attach `build_fn()` once per loaded model under a fresh valid identifier name."""
+        envoy = self._attached.get(key)
+        if envoy is not None:
+            return envoy
+        with self._attach_lock:
+            envoy = self._attached.get(key)
+            if envoy is not None:
+                return envoy
+            name = f"isb_op_{len(self._attached)}"
+            envoy = model.attach(name, build_fn(), rows=rows)
+            self._attached[key] = envoy
+            return envoy
 
     # -- installed edits: one at a time, keyed by the task's parameters -------------------------
     def edit_installed(self, key) -> bool:
@@ -114,9 +123,9 @@ class NnsightOptBackend(_InstalledEdits, VLLMSyncBackend):
     def load(self, repo: str):
         from nnsight.modeling.vllm import VLLM
 
+        self._attached = {}
         model = VLLM(repo, mode="sync", dispatch=True,
                      gpu_memory_utilization=self.gpu_memory_utilization, **self._model_kwargs())
-        self._check_batched(model)
         return model
 
     def _finish(self, result):
@@ -137,23 +146,28 @@ class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
     def __getstate__(self):
         state = super().__getstate__()
         state["_edit"] = None           # the handle's install closures stay with the client
+        state["_attached"] = {}
+        state["_attach_lock"] = None
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._attach_lock is None:
+            self._attach_lock = threading.Lock()
 
     def load(self, repo: str):
         from nnsight.modeling.vllm import VLLM
 
+        self._attached = {}
         model = VLLM(repo, mode="async", dispatch=True, disable_log_stats=True,
                      gpu_memory_utilization=self.gpu_memory_utilization, **self._model_kwargs())
-        self._check_batched(model)
         self._install_on_loop(model)
         return model
 
     def _install_on_loop(self, model) -> None:
-        """Make a cell's plain `with model.edit(...)` install as `async with` does: the block is
-        captured the same way and its install and clear are awaited on the loop that drives the
-        engine (nnsight `RegisteringTracer.__aexit__`, `Registration.ainstall` and `aclear`).
-        A plain `with` on an async engine otherwise refuses at its exit."""
-        edit, run = model.edit, self._run_coro
+        """Make a cell's plain `with model.edit(...)` and `model.attach(...)` install as `async with`
+        and `await model.aattach(...)` do on the loop that drives the engine."""
+        edit, aattach, run = model.edit, model.aattach, self._run_coro
 
         def loop_edit(**kwargs):
             tracer = edit(**kwargs)
@@ -174,7 +188,11 @@ class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
             tracer._handle = loop_handle
             return tracer
 
+        def loop_attach(name, module, rows=None):
+            return run(aattach(name, module, rows=rows))
+
         model.edit = loop_edit
+        model.attach = loop_attach
 
     def _finish(self, result):
         return self._run_coro(result)
