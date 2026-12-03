@@ -461,8 +461,9 @@ SUITES = {s.name: s for s in (
     Suite("somna-eq4-kernels",
           entries=(Entry(("attention_slice",), ("llama3.1-8b", "deepseek-v2-lite")),),
           backends=("nnsight-vllm/paper/fp32", "nnsight-hf/eager", "vllm-lens/1-3-0",
-                    "vllm-hook/1-0-1/qk", "vllm-plain/0-30-0", "vllm-plain/0-32-0",
-                    "vllm-plain/0-33-0", "vllm-plain/0-33-0/eager", "nnsight-vllm/paper"),
+                    "vllm-hook/1-0-1/qk", "vllm-plain/0-30-0", "vllm-plain/0-30-0/eager",
+                    "vllm-plain/0-32-0", "vllm-plain/0-33-0", "vllm-plain/0-33-0/eager",
+                    "nnsight-vllm/paper"),
           reference="nnsight-vllm/paper/fp32", timeout=7200),
     # EQ4 kernel slices (Table 3) of the hybrid MoE models: Gated DeltaNet (Qwen3.5-35B-A3B) and
     # Mamba-2 (Nemotron 3 Nano 30B-A3B) recurrent states, and Qwen3.5-35B-A3B's fused-MoE expert

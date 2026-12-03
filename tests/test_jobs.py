@@ -546,6 +546,46 @@ def _rank_blocks(rank, path, port, barrier, events):
             events.put((entered, time.monotonic()))
 
 
+def _rank_outcome(rank, path, port, outcomes):
+    """One torchrun rank entering one timed block: reports the error it raised, or that it ran."""
+    import os
+    import tempfile
+
+    from isb.jobs import worker
+
+    tempfile.tempdir = str(path.parent)
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", MASTER_PORT=str(port),
+                      ISB_TIMED_LOCK=str(path))
+    worker.sync_ranks = lambda: None
+    try:
+        with worker.timed_lock():
+            outcomes.put((rank, "ran"))
+    except Exception as error:
+        outcomes.put((rank, type(error).__name__))
+
+
+def test_a_rank_at_the_gate_raises_when_rank_0_cannot_open_the_lock_file(tmp_path):
+    """Rank 0 fails on a lock file that does not exist: rank 1, already waiting at the gate, raises
+    instead of waiting forever."""
+    import multiprocessing
+    import os
+    import time
+
+    path = tmp_path / "missing.lock"
+    fork = multiprocessing.get_context("fork")
+    outcomes = fork.Queue()
+    ranks = {rank: fork.Process(target=_rank_outcome,
+                                args=(rank, path, 20000 + os.getpid() % 20000, outcomes))
+             for rank in (1, 0)}
+    ranks[1].start()
+    time.sleep(0.2)                                     # rank 1 is at the gate
+    ranks[0].start()
+    found = dict(outcomes.get(timeout=10) for _ in ranks)
+    for rank in ranks.values():
+        rank.join(10)
+    assert found == {0: "FileNotFoundError", 1: "RuntimeError"}
+
+
 def test_the_ranks_of_one_job_wait_for_the_timed_lock_and_hold_it_until_all_finish(tmp_path):
     """Two ranks behind another job's lock: neither runs a timed block while the other job holds
     the lock, both run every block, and the lock is free only when both ranks have left a block."""

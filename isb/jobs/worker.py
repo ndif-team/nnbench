@@ -25,10 +25,14 @@ def _gate() -> Path:
     return Path(tempfile.gettempdir()) / f"isb-timed-gate-{os.environ['MASTER_PORT']}"
 
 
-def _open_gate(step: int) -> None:
-    """Rank 0, holding the lock: publish that timed block `step` may run, written whole and moved
-    into place so a reader never sees part of it. The launching process's id marks the file as
-    this job's, so a file an earlier job left under the same port admits no one."""
+_ABORT = "abort"        # what rank 0 publishes in place of a block number when it cannot take the lock
+
+
+def _open_gate(step: int | str) -> None:
+    """Rank 0: publish that timed block `step` may run, or `_ABORT` when it failed before it could,
+    written whole and moved into place so a reader never sees part of it. The launching process's
+    id marks the file as this job's, so a file an earlier job left under the same port admits no
+    one."""
     gate = _gate()
     fd, scratch = tempfile.mkstemp(dir=gate.parent, prefix=gate.name + ".")
     with os.fdopen(fd, "w") as handle:
@@ -38,15 +42,18 @@ def _open_gate(step: int) -> None:
 
 def _await_gate(step: int) -> None:
     """A rank other than 0: wait on the host CPU, with no collective and no GPU work, until rank
-    0 has published timed block `step`."""
+    0 has published timed block `step`. Raises when rank 0 published that it failed instead."""
     gate, mine = _gate(), str(os.getppid())
     while True:
         try:
             owner, _, opened = gate.read_text().partition(" ")
         except FileNotFoundError:
             owner, opened = "", "0"
-        if owner == mine and int(opened) >= step:
-            return
+        if owner == mine:
+            if opened == _ABORT:
+                raise RuntimeError(f"rank 0 failed before timed block {step} could start")
+            if int(opened) >= step:
+                return
         time.sleep(0.05)
 
 
@@ -60,7 +67,9 @@ def timed_lock():
     Under torchrun (WORLD_SIZE above 1) rank 0 takes the lock and the other ranks wait for it at a
     gate file (`_gate`) rather than at their first collective, so no rank runs timed work, and no
     NCCL call waits on rank 0, while another job holds the lock. A block that ends without an
-    error ends with a rank barrier, so rank 0 releases the lock only after every rank finished."""
+    error ends with a rank barrier, so rank 0 releases the lock only after every rank finished.
+    When rank 0 fails before it opens the gate it publishes the failure there, so the other ranks
+    raise and none waits forever."""
     global _timed_blocks
     path = os.environ.get("ISB_TIMED_LOCK")
     if not path:
@@ -76,16 +85,24 @@ def timed_lock():
         yield
         sync_ranks()
         return
-    with open(path, "r") as handle:     # a mount that made a directory of a missing file fails here
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            if ranks > 1:
-                _open_gate(_timed_blocks)
-            yield
-            if ranks > 1:
-                sync_ranks()
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    waiting = ranks > 1                 # the other ranks are still at the gate
+    try:
+        with open(path, "r") as handle:     # a mount that made a directory of a missing file fails here
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                if ranks > 1:
+                    _open_gate(_timed_blocks)
+                    waiting = False
+                yield
+                if ranks > 1:
+                    sync_ranks()
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+    except BaseException:
+        if waiting:
+            with contextlib.suppress(OSError):      # the failure being raised is the one to report
+                _open_gate(_ABORT)
+        raise
 
 
 def main(create_backend, job=Path("/job"), output=Path("/output")):
