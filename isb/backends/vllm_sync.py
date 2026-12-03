@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 
+from ..perf.load import record_engine_stats
 from .base import prompts_of
 from .vllm_base import VLLMBackend
 
@@ -243,10 +244,10 @@ class VLLMSyncBackend(VLLMBackend):
         schedules together."""
         from vllm import SamplingParams
 
-        model.vllm_entrypoint.generate(
+        record_engine_stats(model.vllm_entrypoint.generate(
             prompts_of(units),
             SamplingParams(temperature=0.0, top_p=1, max_tokens=new_tokens, min_tokens=new_tokens),
-            use_tqdm=False)
+            use_tqdm=False))
 
     def last(self, t):
         return t[-1:, :]                          # flat [tokens, vocab] -> [1, vocab]

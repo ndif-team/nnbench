@@ -635,3 +635,71 @@ def test_a_sampled_offline_regime_is_scored_against_its_own_units(tmp_path):
     assert not torch.equal(out[("offline_perprompt/b1", "t")], out[("offline_perprompt", "t")][:2])
     with pytest.raises(ValueError, match="sampled_from"):
         ExecutionRegime("offline", units, batch_size=1, sampled_from=8)
+
+
+def test_token_times_are_summarized_only_when_a_request_reports_them():
+    from types import SimpleNamespace
+
+    from isb.backends.hf import StepClock, greedy
+    from isb.perf.load import record_engine_stats, record_token_times
+
+    def prepare(chunk):
+        return lambda: torch.zeros(len(chunk), 1)
+    result, _ = run_offline(prepare, [[0, 1], [2]], passes=2, keep=1)
+    assert result.ttft_ms == [] and not any("ttft" in k or "tpot" in k for k in result.summary())
+
+    calls = []
+
+    def reporting(chunk):
+        def invoke():
+            calls.append(len(chunk))
+            for unit in chunk:
+                record_token_times(10.0 * (unit + 1), 2.0 * (unit + 1))
+            return torch.zeros(len(chunk), 1)
+        return invoke
+    record_token_times(999.0, 999.0)                # left by an earlier call: dropped
+    result, _ = run_offline(reporting, [[0, 1], [2]], passes=2, keep=1)
+    assert len(calls) == 6                          # the warm-up pass's reports are dropped too
+    assert sorted(result.ttft_ms) == [10.0, 10.0, 20.0, 20.0, 30.0, 30.0]
+    summary = result.summary()
+    assert summary["ttft_p50_ms"] == 20.0 and summary["ttft_mean_ms"] == 20.0
+    assert summary["tpot_p50_ms"] == 4.0 and summary["tpot_p99_ms"] <= 6.0
+    assert {f"{k}_{s}_ms" for k in ("ttft", "tpot") for s in ("p50", "p90", "p99", "mean")} \
+        <= set(summary)
+
+    for run in (lambda: run_concurrent(lambda u: reporting([u]), [0, 1, 2], concurrency=2,
+                                       passes=1, keep=1, serial=False),
+                lambda: run_open(lambda u: reporting([u]), [0, 1, 2], rate=500.0, passes=1,
+                                 keep=1, serial=False)):
+        result, _ = run()
+        assert sorted(result.ttft_ms) == [10.0, 20.0, 30.0] and len(result.tpot_ms) == 3
+
+    # the engine's own stats: a request without metrics or with one token reports nothing
+    stats = SimpleNamespace(first_token_latency=0.05, first_token_ts=1.0, last_token_ts=1.3,
+                            num_generation_tokens=4)
+    one = SimpleNamespace(first_token_latency=0.05, first_token_ts=1.0, last_token_ts=1.0,
+                          num_generation_tokens=1)
+
+    def engine(chunk):
+        def invoke():
+            record_engine_stats([SimpleNamespace(metrics=m) for m in (stats, None, one)])
+            return torch.zeros(len(chunk), 1)
+        return invoke
+    result, _ = run_offline(engine, [[0]], passes=1, keep=1)
+    assert result.ttft_ms == pytest.approx([50.0]) and result.tpot_ms == pytest.approx([100.0])
+
+    # the transformers streamer: the prompt, then one call per step, one report per unit
+    def decode(chunk):
+        def invoke():
+            clock = greedy(3, len(chunk))["streamer"]
+            for _ in range(4):
+                clock.put(None)
+                time.sleep(0.002)
+            clock.end()
+            return torch.zeros(len(chunk), 1)
+        return invoke
+    assert "streamer" not in greedy(1, 2) and "streamer" not in greedy(3)
+    assert isinstance(greedy(3, 2)["streamer"], StepClock)
+    result, _ = run_offline(decode, [[0, 1]], passes=1, keep=1)
+    assert len(result.ttft_ms) == len(result.tpot_ms) == 2
+    assert result.ttft_ms[0] >= 2.0 and 1.5 <= result.tpot_ms[0] <= 50.0

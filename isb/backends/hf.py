@@ -1,15 +1,37 @@
 """HF Transformers backend: the per-family control. Several units run as one left-padded batch."""
 from __future__ import annotations
 
+from ..perf.load import TokenClock
 from .base import Backend, prompts_of
 
 
-def greedy(new_tokens):
+class StepClock:
+    """A transformers streamer that only timestamps: `generate` hands it the prompt ids once, then
+    each step's tokens for the whole batch, then `end()`, which reports one first-token and
+    per-token time per unit. It keeps no tensor."""
+
+    def __init__(self, units: int):
+        self.units, self.clock, self.steps = units, TokenClock(), -1
+
+    def put(self, value) -> None:
+        self.steps += 1                 # the first call carries the prompt
+        self.clock.seen(self.steps)
+
+    def end(self) -> None:
+        for _ in range(self.units):
+            self.clock.finish()
+
+
+def greedy(new_tokens, units=None):
     """`generate` arguments for a greedy decode held to exactly `new_tokens` tokens: no sampling,
     and no repetition penalty from the checkpoint's generation config (Qwen2.5-Instruct sets 1.05),
-    the rule vLLM's explicit sampling parameters decode by."""
-    return {"max_new_tokens": new_tokens, "min_new_tokens": new_tokens, "do_sample": False,
-            "repetition_penalty": 1.0}
+    the rule vLLM's explicit sampling parameters decode by. With `units`, the batch size, a decode
+    of several tokens also clocks its steps (`StepClock`)."""
+    kwargs = {"max_new_tokens": new_tokens, "min_new_tokens": new_tokens, "do_sample": False,
+              "repetition_penalty": 1.0}
+    if units is not None and new_tokens > 1:
+        kwargs["streamer"] = StepClock(units)
+    return kwargs
 
 
 def generated(ids, new_tokens):
@@ -168,7 +190,7 @@ class HFBackend(Backend):
         prompts = self.many(prompts, "generate")
         it = slice(0, new_tokens) if bounded else slice(None)
         with torch.no_grad():
-            with model.generate(**greedy(new_tokens)) as tracer:
+            with model.generate(**greedy(new_tokens, len(prompts))) as tracer:
                 with tracer.invoke(prompts):
                     rows = list().save()
                     if build_step is not None:
@@ -191,7 +213,7 @@ class HFBackend(Backend):
             with model.trace(sources):              # trace 1: snapshot the source activations
                 ca = capture().save()
             clean_act = ca.detach()                 # stays where the trace saved it
-            with model.generate(**greedy(new_tokens)) as tracer:
+            with model.generate(**greedy(new_tokens, len(bases))) as tracer:
                 with tracer.invoke(bases):
                     rows = list().save()
                     inject(clean_act)               # outside the loop: the first forward
@@ -225,7 +247,7 @@ class HFBackend(Backend):
             if new_tokens == 1:
                 out = model._module(**inputs).logits[:, -1, :].argmax(-1, keepdim=True)
             else:
-                out = model._module.generate(**inputs, **greedy(new_tokens))
+                out = model._module.generate(**inputs, **greedy(new_tokens, len(units)))
         return out.cpu()
 
     def last(self, t):

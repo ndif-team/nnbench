@@ -16,6 +16,13 @@ open loop), then `passes` timed sweeps. A pass is timed between CUDA syncs; a re
 return, or open loop from its scheduled arrival, so a late issue counts against the system. Call
 preparation (the fresh parameter copy) happens outside both. The outputs of the first `keep` units
 of the last pass are returned for the executor's timed check.
+
+A backend that sees a generating request's tokens arrive reports its time to first token and time
+per output token (`TokenClock`, or `record_engine_stats` for the times vLLM measured itself); a
+timed pass collects what its requests reported into `LoadResult.ttft_ms` / `tpot_ms`. Both count
+from the request's issue to the engine, so under an open loop they leave out the wait between a
+request's scheduled arrival and its issue, which `request_ms` includes. A prefill-only request
+(one token) reports nothing, and its record carries no token-time fields.
 """
 from __future__ import annotations
 
@@ -29,6 +36,88 @@ from time import perf_counter
 from typing import Any, Callable
 
 from .timing import force_gc, peak_mem_mb, reset_peak_mem, sync_cuda, sync_ranks
+
+
+class _TokenTimes:
+    """Per-request time to first token and time per output token, in ms, reported by the backend
+    code that sees a generating request's tokens arrive and collected by the pass that issued it.
+    One process-wide collector: an engine delivers tokens on its own loop or worker thread, which
+    carries neither the client thread's locals nor its context."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._ttft: list = []
+        self._tpot: list = []
+
+    def record(self, ttft_ms: float, tpot_ms: float | None) -> None:
+        with self._lock:
+            self._ttft.append(ttft_ms)
+            if tpot_ms is not None:
+                self._tpot.append(tpot_ms)
+
+    def drain(self) -> tuple:
+        with self._lock:
+            ttft, tpot, self._ttft, self._tpot = self._ttft, self._tpot, [], []
+        return ttft, tpot
+
+
+_TOKEN_TIMES = _TokenTimes()
+
+
+def record_token_times(ttft_ms: float, tpot_ms: float | None = None) -> None:
+    """Report one generating request's time to first token and, when it produced more than one
+    token, its mean time per later token. Costs one lock and two appends; a call no load pass is
+    collecting (a check call, a warm-up) is dropped when the next pass starts."""
+    _TOKEN_TIMES.record(ttft_ms, tpot_ms)
+
+
+class TokenClock:
+    """Times one generating request from where its tokens arrive. Made when the request is issued;
+    `seen(count)` is called with the tokens produced so far each time some arrive, and `finish()`
+    reports the request: first token minus issue, and the span from the first token to the last
+    over the tokens after the first. A request that produced no token reports nothing."""
+    __slots__ = ("start", "first", "last", "count")
+
+    def __init__(self):
+        self.start = perf_counter()
+        self.first = self.last = None
+        self.count = 0
+
+    def seen(self, count: int) -> None:
+        if count <= self.count:
+            return
+        now = perf_counter()
+        if self.first is None:
+            self.first = now
+        self.last, self.count = now, count
+
+    def finish(self) -> None:
+        if self.first is None:
+            return
+        later = self.count - 1
+        record_token_times((self.first - self.start) * 1000.0,
+                           (self.last - self.first) * 1000.0 / later if later > 0 else None)
+
+
+def record_engine_stats(outputs) -> None:
+    """Report the token times vLLM measured itself for finished requests: `RequestOutput.metrics`
+    (vllm/v1/metrics/stats.py `RequestStateStats`: the first token's latency from arrival, and the
+    engine-core times of the first and last token), which a blocking `LLM.generate` call returns
+    only from an engine built with stats logging on. An output without metrics reports nothing, and
+    neither does a prefill-only request (one token). For blocking engines only: a request whose
+    stream the caller clocks itself (`TokenClock`) would be reported twice."""
+    for output in outputs:
+        stats = output.metrics
+        if stats is None or stats.num_generation_tokens < 2:
+            continue
+        record_token_times(stats.first_token_latency * 1000.0,
+                           (stats.last_token_ts - stats.first_token_ts) * 1000.0
+                           / (stats.num_generation_tokens - 1))
+
+
+def _percentile(values: list, q: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, round(q / 100 * (len(ordered) - 1))))]
 
 
 class _FifoGate:
@@ -71,6 +160,16 @@ class LoadResult:
     peak_mem_mb: float = 0.0
     offered_rate: float | None = None   # open loop: arrivals per second
     max_in_flight: int | None = None    # open loop: most requests issued and not yet returned
+    # per generating request of the timed passes, where the backend reports them
+    # (`record_token_times`): time to first token, and mean time per token after the first
+    ttft_ms: list = field(default_factory=list)
+    tpot_ms: list = field(default_factory=list)
+
+    def collect_token_times(self) -> None:
+        """Take the token times reported since the last drain into this result."""
+        ttft, tpot = _TOKEN_TIMES.drain()
+        self.ttft_ms.extend(ttft)
+        self.tpot_ms.extend(tpot)
 
     @property
     def median_pass_ms(self) -> float:
@@ -82,11 +181,24 @@ class LoadResult:
         return self.units / (self.median_pass_ms / 1000.0)
 
     def percentile(self, q: float) -> float:
-        ordered = sorted(self.request_ms)
-        rank = min(len(ordered) - 1, max(0, round(q / 100 * (len(ordered) - 1))))
-        return ordered[rank]
+        return _percentile(self.request_ms, q)
+
+    def _token_summary(self) -> dict:
+        """The token-time fields, present only for the measure a backend reported."""
+        out = {}
+        for name, values in (("ttft", self.ttft_ms), ("tpot", self.tpot_ms)):
+            if values:
+                out.update({f"{name}_p50_ms": _percentile(values, 50),
+                            f"{name}_p90_ms": _percentile(values, 90),
+                            f"{name}_p99_ms": _percentile(values, 99),
+                            f"{name}_mean_ms": statistics.fmean(values),
+                            f"{name}_ms": list(values)})
+        return out
 
     def summary(self) -> dict:
+        return {**self._summary(), **self._token_summary()}
+
+    def _summary(self) -> dict:
         return {"units": self.units, "calls_per_pass": self.calls, "concurrency": self.concurrency,
                 "serial": self.serial, "passes": len(self.pass_ms),
                 "pass_ms": list(self.pass_ms), "median_pass_ms": self.median_pass_ms,
@@ -119,6 +231,7 @@ def run_offline(prepare: Callable[[list], Callable[[], Any]], chunks: list, *, p
         calls = [prepare(chunk) for chunk in chunks]
         sync_ranks()
         sync_cuda()
+        _TOKEN_TIMES.drain()                 # what untimed calls reported is not this pass's
         start = perf_counter()
         for index, call in enumerate(calls):
             t0 = perf_counter()
@@ -130,6 +243,7 @@ def run_offline(prepare: Callable[[list], Callable[[], Any]], chunks: list, *, p
         sync_cuda()
         if timed:
             result.pass_ms.append((perf_counter() - start) * 1000.0)
+            result.collect_token_times()
     result.peak_mem_mb = peak_mem_mb()
     return result, outputs
 
@@ -184,6 +298,7 @@ def run_concurrent(prepare: Callable[[Any], Callable[[], Any]], units: list, *, 
 
             sync_ranks()
             sync_cuda()
+            _TOKEN_TIMES.drain()             # what untimed calls reported is not this pass's
             start = perf_counter()
             futures = [pool.submit(client) for _ in range(workers)]
             for fut in futures:
@@ -195,6 +310,7 @@ def run_concurrent(prepare: Callable[[Any], Callable[[], Any]], units: list, *, 
             if timed:
                 result.pass_ms.append(elapsed)
                 result.request_ms.extend(latencies)
+                result.collect_token_times()
             return produced
 
         sweep(list(range(n_workers)), timed=False, warm_all=True)
@@ -271,6 +387,7 @@ def run_open(prepare: Callable[[Any], Callable[[], Any]], units: list, *, rate: 
             futures = []
             sync_ranks()
             sync_cuda()
+            _TOKEN_TIMES.drain()             # what untimed calls reported is not this pass's
             start = perf_counter()
             for index, offset in enumerate(offsets):
                 if errors:
@@ -299,6 +416,7 @@ def run_open(prepare: Callable[[Any], Callable[[], Any]], units: list, *, rate: 
             elapsed, latencies, outputs, peak = sweep()
             result.pass_ms.append(elapsed)
             result.request_ms.extend(latencies)
+            result.collect_token_times()
             result.max_in_flight = max(result.max_in_flight, peak)
         result.peak_mem_mb = peak_mem_mb()
     return result, outputs

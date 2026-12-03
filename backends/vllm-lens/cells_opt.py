@@ -32,6 +32,7 @@ from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import resolve_token
 from isb.data import locate
+from isb.perf.load import record_engine_stats
 
 from .backend import clear_persistent_hooks
 from .cells import (
@@ -101,6 +102,7 @@ def _persistent_read(model, prompts, key, build_hooks, *, max_tokens=1, extra=No
                             extra_args=dict(extra) if extra else None)
     try:
         outs = model.llm.generate(list(prompts), params, use_tqdm=False)
+        record_engine_stats(outs)
         raw = model.llm.collect_hook_results()
     finally:
         model.llm.collective_rpc("clear_persistent_hook_results")
@@ -132,6 +134,7 @@ def _hooked(model, prompts, fns, layers, *, max_tokens=1, extra=None, with_outpu
 
     sampling = params(fns[0]) if all(fn is fns[0] for fn in fns) else [params(fn) for fn in fns]
     outs = model.llm.generate(list(prompts), sampling, use_tqdm=False)
+    record_engine_stats(outs)
     saved = [out.hook_results["0"] for out in outs]
     return (outs, saved) if with_outputs else saved
 
