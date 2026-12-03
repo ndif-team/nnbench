@@ -420,9 +420,14 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
     for (_, label), case, call, alternative, timed_out in timed_cases:   # after every timed call
         case["error_stage"] = "check"
         try:
-            out = _checked(regime, call, be, model)
-            if regime.kind == "offline":
-                per_unit = outputs.get((reference, (alternative or {}).get("row", label)))
+            per_unit = (outputs.get((reference, (alternative or {}).get("row", label)))
+                        if regime.kind == "offline" else None)
+            if per_unit is not None and alternative is None and regime.batch_size == 1:
+                # a batch of one is the per-unit call: the reference stack already holds this
+                # row's check calls on the same units
+                out = per_unit
+            else:
+                out = _checked(regime, call, be, model)
                 if per_unit is not None:        # else scoring reports the gap
                     out = _first_rows(out, per_unit.shape[-2 if per_unit.dim() >= 2 else 0])
             outputs[(name, label)] = out

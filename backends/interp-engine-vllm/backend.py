@@ -11,6 +11,7 @@ from importlib import metadata
 
 from isb.backends.base import Backend, SerialTokenizer, prompts_of
 from isb.jobs.worker import merge_requirements, options
+from isb.perf.load import clocked_stream
 from isb.runs import EngineConfig, RunConfig
 
 
@@ -63,16 +64,30 @@ class InterpEngineBackend(Backend):
 
         engine = sync_model(load_model(repo, backend=self.backend, **self.engine_options))
         engine.warmup()
+        # Token times of every generating request, clocked on the AsyncLLM stream `warmup` built
+        # (vllm_backend.py: `generate_steps`, `capture_generation` and the steered generations all
+        # read `self.engine.generate`), the boundary the other systems' engines are clocked at.
+        served = engine.model.engine
+        served.generate = clocked_stream(served.generate)
         config = AutoConfig.from_pretrained(repo)
         model = EngineModel(engine, SerialTokenizer(AutoTokenizer.from_pretrained(repo)), config,
                             config.num_hidden_layers)
         # The engine wraps its runner's input preparation on the first capture, steer or attention
         # registration and keeps the wrapper (vllm_capture/_demux.py, `_ensure_patched`); one
         # untimed captured request puts every timed call, a plain one included, on the engine in
-        # that state. The last layer is a read tap on every static tap set (`spec_static_points`).
+        # that state.
         engine.runner.run(engine.model.capture(model.tokenizer("The")["input_ids"],
-                                               [f"resid_post.{config.num_hidden_layers - 1}"]))
+                                               [self.warmup_point(config.num_hidden_layers)]))
         return model
+
+    def warmup_point(self, n_layers: int) -> str:
+        """The point the load's untimed capture reads: the first static read tap the config
+        declares, since a static engine serves only its taps; the last layer's `resid_post` on an
+        engine that serves every point (eager, or `static_points="auto"`)."""
+        points = self.engine_options.get("static_points")
+        if isinstance(points, (list, tuple)) and points:
+            return points[0]
+        return f"resid_post.{n_layers - 1}"
 
     def plain(self, model, units, *, new_tokens=1):
         """`generate_steps` with no capture points and no steering spec, one request per prompt,

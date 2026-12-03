@@ -23,13 +23,21 @@ class _Engine:
     `decode_residuals_topk`; every decode records how many rows it unembedded at once."""
 
     def __init__(self):
-        self.decoded = []
+        self.decoded, self.lensed = [], []
 
     async def capture(self, ids, points, steering_spec=None, rows=None):
         layers = [int(p.split(".")[1]) for p in points]
         positions = range(len(ids)) if rows is None else rows
         return {p: torch.stack([_resid(layer, ids[:pos + 1]) for pos in positions])
                 for p, layer in zip(points, layers)}
+
+    async def generate_with_lens(self, ids, specs, *, top_n, max_tokens, skip_before):
+        """The in-worker lens of 1.13+: one step per position read, each spec's top ids."""
+        (spec,) = specs
+        self.lensed.append(list(spec.layers))
+        for pos in range(skip_before, len(ids) + max_tokens):
+            rows = torch.stack([_resid(layer, ids[:pos + 1]) for layer in spec.layers])
+            yield SimpleNamespace(top_ids=[(rows @ W).topk(top_n).indices])
 
     async def decode_residuals_topk(self, flat, *, top_n):
         self.decoded.append(len(flat))
@@ -54,7 +62,11 @@ def _model():
 def cells(monkeypatch):
     fake = ModuleType("interp_engine")
     fake.to_address = lambda point: point
+    api = ModuleType("interp_engine.api")
+    api.LensSpec = lambda layers: SimpleNamespace(layers=layers)
+    fake.api = api
     monkeypatch.setitem(sys.modules, "interp_engine", fake)
+    monkeypatch.setitem(sys.modules, "interp_engine.api", api)
     real = metadata.version
     monkeypatch.setattr(metadata, "version",
                         lambda name: "1.14.3" if name == "interp-engine" else real(name))
@@ -87,7 +99,10 @@ def test_captured_rows_decode_a_bounded_number_of_prompts_per_unembed(cells, mon
         assert torch.equal(out, expected.to(torch.bfloat16).float())
     else:
         assert torch.equal(out[..., 0], expected.argmax(-1))
-    assert engine.decoded == [8 * len(LAYERS)] * 2 + [3 * len(LAYERS)]
+    if blocks and not check:        # 1.13+ timed read: one in-worker lens request per prompt
+        assert engine.decoded == [] and engine.lensed == [[0, 2]] * len(UNITS)
+    else:
+        assert engine.decoded == [8 * len(LAYERS)] * 2 + [3 * len(LAYERS)]
 
 
 @pytest.mark.parametrize("n_layers,calls,last", [(32, 4, 64), (80, 11, 6), (126, 16, 16),

@@ -1,6 +1,8 @@
 """HF Transformers backend: the per-family control. Several units run as one left-padded batch."""
 from __future__ import annotations
 
+from time import perf_counter
+
 from ..perf.load import TokenClock
 from .base import Backend, prompts_of
 
@@ -8,13 +10,18 @@ from .base import Backend, prompts_of
 class StepClock:
     """A transformers streamer that only timestamps: `generate` hands it the prompt ids once, then
     each step's tokens for the whole batch, then `end()`, which reports one first-token and
-    per-token time per unit. It keeps no tensor."""
+    per-token time per unit. The clock starts when `generate` hands over the prompt, the moment
+    the decode begins, so a traced generation and a plain one are timed from the same point: what
+    runs between building the arguments and that call (tokenization, compiling the trace) is in
+    neither's time to first token. It keeps no tensor."""
 
     def __init__(self, units: int):
         self.units, self.clock, self.steps = units, TokenClock(), -1
 
     def put(self, value) -> None:
         self.steps += 1                 # the first call carries the prompt
+        if self.steps == 0:
+            self.clock.start = perf_counter()
         self.clock.seen(self.steps)
 
     def end(self) -> None:

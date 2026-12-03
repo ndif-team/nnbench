@@ -141,10 +141,15 @@ def environment(name, job, output, gpu, root=ROOT):
         env["ISB_CPUSET_CPUS"], env["ISB_CPUSET_MEMS"] = numa_placement(gpus)
     if env.get("ISB_TIMED_LOCK"):
         lock = Path(env["ISB_TIMED_LOCK"]).resolve()
+        if lock.is_dir():       # what a bind mount of a missing file leaves behind; `flock` needs a file
+            raise IsADirectoryError(f"ISB_TIMED_LOCK names a directory: {lock}")
         lock.parent.mkdir(parents=True, exist_ok=True)
         lock.touch()
         env["ISB_TIMED_LOCK"] = str(lock)
         env["ISB_TIMED_LOCK_PATH"] = "/run/isb-timed.lock"      # where compose.yml mounts it
+    else:
+        # the caller's own ISB_TIMED_LOCK_PATH must not turn the lock on inside the container
+        env.pop("ISB_TIMED_LOCK_PATH", None)
     return env
 
 
@@ -373,7 +378,8 @@ def run_session(name, items, session_dir, *, gpu="0", timeout=1800, root=ROOT, l
     for _, experiment, output in items:
         rec = {"backend": name, "experiment_id": experiment["id"], "project": project,
                "session_size": len(items), "launcher": launcher, "status": "running",
-               "source": initial_source}
+               "source": initial_source,
+               "cpuset": {"cpus": env["ISB_CPUSET_CPUS"], "mems": env.get("ISB_CPUSET_MEMS", "")}}
         write_json(output / "execution.json", rec)
         records.append(rec)
 

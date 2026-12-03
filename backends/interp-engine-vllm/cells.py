@@ -38,7 +38,6 @@ from isb.methodologies.kernel_slice_inspect import window_slice
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import resolve_token
 from isb.data import locate
-from isb.perf.load import TokenClock
 
 from .backend import clear_global_steering
 
@@ -254,15 +253,9 @@ def _direction(model, token_id):
 
 
 async def _token_ids(steps):
-    """The ids of a `generate_steps` stream's GenSteps, in order. A stream of more than one step is
-    a generation, whose token times are reported from the steps' arrival (`TokenClock`)."""
-    clock, ids = TokenClock(), []
-    async for step in steps:
-        ids.append(step.token_id)
-        clock.seen(len(ids))
-    if len(ids) > 1:
-        clock.finish()
-    return ids
+    """The ids of a `generate_steps` stream's GenSteps, in order. Token times are reported from
+    the engine's stream underneath (backend.py, `load`)."""
+    return [step.token_id async for step in steps]
 
 
 def _token_table(seqs, max_tokens):
@@ -535,7 +528,7 @@ def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export
     """`capture_generation` returns the point at prompt and generated positions,
     [prompt_len + generated_len - 1, d_model] on CPU (`protocol.py`); the rows from the last prompt
     token on are the newest position of each decode step, returned as [new_tokens, B, d_model], or
-    for `layers` (one request captures every listed point) [new_tokens, B, len(layers), d_model].
+    for `layers` (one request captures every listed point) [new_tokens, len(layers), B, d_model].
     `capture_generation` builds its own `SamplingParams(max_tokens, temperature, seed)` and takes
     no `min_tokens` or `ignore_eos` (vllm_backend.py, 1.14.3), so a prompt that reaches EOS early
     has fewer rows than steps; the call refuses it rather than pad the decode. `export=False` is the
@@ -558,8 +551,8 @@ def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export
                                f"request stopped at EOS, and capture_generation takes no "
                                f"min_tokens or ignore_eos to hold it to its length")
         rows.append(steps)                                                    # [new_tokens, K, d_model]
-    out = torch.stack(rows, dim=1)                                            # [new_tokens, B, K, d_model]
-    return out if layers is not None else out[:, :, 0]
+    out = torch.stack(rows, dim=2)                                            # [new_tokens, K, B, d_model]
+    return out if layers is not None else out[:, 0]
 
 
 @cell("gen_patching", family="*", backend="interp_engine")

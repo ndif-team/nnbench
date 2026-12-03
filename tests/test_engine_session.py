@@ -417,6 +417,7 @@ def test_run_session_end_to_end_scores_and_passes_audit(tmp_path, monkeypatch, l
         recs = local.run_session(s.backend, s.items, run_dir / ".sessions" / f"s-{idx}",
                                  root=repo, launcher=launcher)
         assert all(r["status"] == "completed" for r in recs)
+        assert all(set(r["cpuset"]) == {"cpus", "mems"} for r in recs)  # as a single job records
 
     assert container_launches == ["nnsight-hf/default", "cand-vllm/default", "vllm-plain/default"]
     assert not (run_dir / ".sessions").exists()
@@ -665,3 +666,31 @@ def test_generated_tensors_match_requires_step0_and_handles_later_prefix_flip():
     bad_timed[0, :, :] = -bad_timed[0, :, :]
     ok_bad, _ = generated_tensors_match(bad_timed, checked)
     assert ok_bad is False
+
+
+def test_a_multi_layer_capture_keeps_its_units_on_the_second_to_last_axis():
+    """`[steps, K, B, d]`: the per-unit stack joins units on dim -2, cutting to the scored units
+    leaves steps and layers whole, and the timed check follows each unit across its layers."""
+    from types import SimpleNamespace
+
+    from isb.oracle.checks import generated_tensors_match
+    from isb.sweep.execute import _first_rows, _per_unit_stack
+
+    steps, layers, units, d = 64, 32, 256, 8
+    full = torch.randn(steps, layers, units, d)
+    call = SimpleNamespace(prepare=lambda be, model, chunk, check: lambda: full[:, :, chunk])
+    stacked = _per_unit_stack(call, None, None, list(range(units)))
+    assert stacked.shape == (steps, layers, units, d) and torch.equal(stacked, full)
+    cut = _first_rows(stacked, 16)
+    assert cut.shape == (steps, layers, 16, d) and torch.equal(cut, full[:, :, :16])
+
+    timed = cut.to(torch.bfloat16)
+    ok, metrics = generated_tensors_match(timed, cut)
+    assert ok is True and metrics["steps_matched"] == 1.0
+    flipped = cut.clone()                       # unit 5 leaves the prefix at step 3, at one layer
+    flipped[3:, 7, 5] = torch.randn(steps - 3, d)
+    ok, metrics = generated_tensors_match(timed, flipped)
+    assert ok is True and metrics["steps_matched"] == pytest.approx(1 - (steps - 3) / (steps * 16))
+    wrong = cut.clone()
+    wrong[0, 7, 5] = -wrong[0, 7, 5]            # the prefill row of one layer and unit
+    assert generated_tensors_match(timed, wrong)[0] is False

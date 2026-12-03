@@ -32,7 +32,6 @@ from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import resolve_token
 from isb.data import locate
-from isb.perf.load import record_engine_stats
 
 from .backend import clear_persistent_hooks
 from .cells import (
@@ -102,7 +101,6 @@ def _persistent_read(model, prompts, key, build_hooks, *, max_tokens=1, extra=No
                             extra_args=dict(extra) if extra else None)
     try:
         outs = model.llm.generate(list(prompts), params, use_tqdm=False)
-        record_engine_stats(outs)
         raw = model.llm.collect_hook_results()
     finally:
         model.llm.collective_rpc("clear_persistent_hook_results")
@@ -134,7 +132,6 @@ def _hooked(model, prompts, fns, layers, *, max_tokens=1, extra=None, with_outpu
 
     sampling = params(fns[0]) if all(fn is fns[0] for fn in fns) else [params(fn) for fn in fns]
     outs = model.llm.generate(list(prompts), sampling, use_tqdm=False)
-    record_engine_stats(outs)
     saved = [out.hook_results["0"] for out in outs]
     return (outs, saved) if with_outputs else saved
 
@@ -326,13 +323,15 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
     return _persistent_write(model, units, key, lambda: steer["apply_hooks"])
 
 
-def _token_norm_fn(layer, direction, alpha):
-    """Per-token norm-scaled steer as a persistent Hook, avoiding per-request `SteeringVector`
-    RPCs on `AsyncLLM` (matches `_monitor_fn` and `SteeringVector(norm_match=True)`)."""
+def _token_norm_fn(layers, direction, alpha):
+    """Per-token norm-scaled steer at each of `layers` as a persistent Hook, avoiding per-request
+    `SteeringVector` RPCs on `AsyncLLM` (matches `_monitor_fn` and
+    `SteeringVector(norm_match=True)`)."""
+    layers = frozenset(layers)
     moved = []
 
     def steer(ctx, h):
-        if ctx.layer_idx == layer:
+        if ctx.layer_idx in layers:
             if not moved:
                 moved.append(direction.to(device=h.device, dtype=h.dtype))
             return h + (alpha * h.norm(dim=-1, keepdim=True)) * moved[0]
@@ -342,27 +341,31 @@ def _token_norm_fn(layer, direction, alpha):
 
 @cell("gen_steering", family="llama", backend="vllm_lens_opt")
 def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
-                 scale_by="mean_norm", check=False):
+                 scale_by="mean_norm", layers=None, check=False):
     """`cells.py`'s decode steering, using persistent hooks on both offline `vllm.LLM` and
-    online `AsyncLLM` for `scale_by="mean_norm"` and `scale_by="token_norm"`."""
-    layer = layer % model.n_layers
+    online `AsyncLLM` for `scale_by="mean_norm"` and `scale_by="token_norm"`. `layers` replaces
+    `layer`: every listed layer is steered, `alpha / len(layers)` each."""
+    steered = [i % model.n_layers for i in (layers if layers is not None else [layer])]
     scale = scale_by
     if not (_can_persist_write(model) and alpha != 0 and scale in ("mean_norm", "token_norm") and not check):
-        return _gen_steering_base(be, model, units, layer=layer, target=target, alpha=alpha,
-                                  new_tokens=new_tokens, scale_by=scale_by, check=check)
+        return _gen_steering_base(be, model, units, layer=layer, layers=layers, target=target,
+                                  alpha=alpha, new_tokens=new_tokens, scale_by=scale_by,
+                                  check=check)
     if scale == "token_norm":
         from vllm_lens import Hook
 
         direction = _direction(model, resolve_token(model.tokenizer, target))
-        key = ("gen_steering_token_norm", target, layer, alpha)
+        key = ("gen_steering_token_norm", target, tuple(steered), alpha)
+        share = alpha / len(steered)
         tokens = _persistent_write(
             model, units, key,
-            lambda: [Hook(fn=_token_norm_fn(layer, direction, alpha), layer_indices=[layer])],
+            lambda: [Hook(fn=_token_norm_fn(steered, direction, share),
+                          layer_indices=sorted(set(steered)))],
             new_tokens=new_tokens,
         )
         return tokens.t().unsqueeze(-1)
-    steer = _steer_args(be, model, units, [layer], target, alpha, scale)
-    key = ("gen_steering_mean_norm", target, layer, alpha)
+    steer = _steer_args(be, model, units, steered, target, alpha, scale)
+    key = ("gen_steering_mean_norm", target, tuple(steered), alpha)
     tokens = _persistent_write(model, units, key, lambda: steer["apply_hooks"],
                                new_tokens=new_tokens)
     return tokens.t().unsqueeze(-1)
@@ -400,42 +403,60 @@ def residual_readout(be, model, units, *, layers):
 
 
 @cell("gen_capture", family="llama", backend="vllm_lens_opt")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False):
+def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export=True,
+                check=False):
     """Per-step residual capture over a greedy decode: keeps only `h[-1:].cpu()` and the running
     token count `seen` per forward, then selects `[prompt_len .. prompt_len + new_tokens - 1]` so
     neither intermediate prefill chunks nor post-EOS steps shift the decode rows, while avoiding
-    copying the full prompt prefix via `output_residual_stream`."""
-    layer = layer % model.n_layers
+    copying the full prompt prefix via `output_residual_stream`. `layers` replaces `layer`: one
+    Hook reads every listed layer, `[new_tokens, len(layers), B, d]`."""
     if not export:
         return _generated_tokens(model, units, new_tokens=new_tokens).t().unsqueeze(-1)
+    read = [i % model.n_layers for i in (layers if layers is not None else [layer])]
+    hooked = sorted(set(read))
+    first = hooked[0]
 
     def step_hook(ctx, h):
+        # a forward calls the hooked layers in ascending order: the first counts the forward's
+        # tokens, and every layer appends its newest row
         if not _rank0():
             return
-        seen = ctx.saved.get("_seen", 0) + h.shape[0]
-        ctx.saved["_seen"] = seen
-        ctx.saved.setdefault("ends", []).append(seen)
+        if ctx.layer_idx == first:
+            seen = ctx.saved.get("_seen", 0) + h.shape[0]
+            ctx.saved["_seen"] = seen
+            ctx.saved.setdefault("ends", []).append(seen)
         ctx.saved.setdefault("rows", []).append(h[-1:].cpu())
 
     if _can_persist(model):
         from vllm_lens import Hook
 
-        key = ("gen_capture", layer, new_tokens)
+        key = ("gen_capture", tuple(hooked), new_tokens)
         outs, saved = _persistent_read(model, units, key,
-                                       lambda: [Hook(fn=step_hook, layer_indices=[layer])],
+                                       lambda: [Hook(fn=step_hook, layer_indices=hooked)],
                                        max_tokens=new_tokens, with_outputs=True)
     else:
-        outs, saved = _hooked(model, units, [step_hook] * len(units), [layer],
+        outs, saved = _hooked(model, units, [step_hook] * len(units), hooked,
                               max_tokens=new_tokens, with_outputs=True)
+    return step_rows(outs, saved, hooked, read, new_tokens, layered=layers is not None)
+
+
+def step_rows(outs, saved, hooked, read, new_tokens, *, layered):
+    """`gen_capture`'s result from each request's saved forwards: `ends[j]` is the token count
+    after forward `j` and `rows` holds that forward's newest row at each of `hooked`, ascending.
+    Keeps the forwards that end on a decode position and returns `[new_tokens, len(read), B, d]`
+    in the `read` order, or `[new_tokens, B, d]` without `layered`."""
+    k = len(hooked)
     rows = []
     for out, s in zip(outs, saved):
         prompt_len = len(out.prompt_token_ids)
-        by_end = dict(zip(s.get("ends", ()), s.get("rows", ())))
-        picked = [by_end[prompt_len + k] for k in range(new_tokens) if (prompt_len + k) in by_end]
+        kept = s.get("rows", ())
+        by_end = {end: torch.cat(kept[j * k:(j + 1) * k]) for j, end in enumerate(s.get("ends", ()))}
+        picked = [by_end[prompt_len + t] for t in range(new_tokens) if (prompt_len + t) in by_end]
         if len(picked) != new_tokens:
             raise RuntimeError(f"collected {len(picked)} per-step rows, expected {new_tokens}")
-        rows.append(torch.cat(picked))
-    return torch.stack(rows, dim=1)                                             # [new_tokens, B, d]
+        rows.append(_in_order(torch.stack(picked, dim=1), hooked, read).transpose(0, 1))
+    out = torch.stack(rows, dim=2)                                       # [new_tokens, K, B, d]
+    return out if layered else out[:, 0]                                 # or [new_tokens, B, d]
 
 
 @cell("conditional_gen_monitor", family="llama", backend="vllm_lens_opt")

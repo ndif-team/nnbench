@@ -9,11 +9,21 @@ from __future__ import annotations
 
 import contextlib
 
-from ..perf.load import record_engine_stats
+from ..perf.load import record_blocking_engine
 from .base import prompts_of
 from .vllm_base import VLLMBackend
 
 SAMPLING = {"temperature": 0.0, "top_p": 1, "max_tokens": 1}   # greedy, one step
+
+
+def blocking_stats(model):
+    """Report the token times of every generation nnsight's blocking `vllm.LLM` runs: its
+    `generate`, which a trace, an installed edit's request and a plain call all go through
+    (nnsight modeling/vllm: `VLLM._call`), is wrapped on the engine object. The engine is built
+    with `disable_log_stats=False`, since `vllm.LLM` otherwise turns the request stats off and its
+    outputs carry no metrics (vllm/entrypoints/llm.py). Returns `model`."""
+    record_blocking_engine(model.vllm_entrypoint)
+    return model
 
 
 class VLLMSyncBackend(VLLMBackend):
@@ -39,8 +49,8 @@ class VLLMSyncBackend(VLLMBackend):
         kw = self._engine_kwargs()
         if self.tensor_parallel_size > 1:
             kw["tensor_parallel_size"] = self.tensor_parallel_size
-        return VLLM(repo, mode="sync", dispatch=True,
-                    gpu_memory_utilization=self.gpu_memory_utilization, **kw)
+        return blocking_stats(VLLM(repo, mode="sync", dispatch=True, disable_log_stats=False,
+                                   gpu_memory_utilization=self.gpu_memory_utilization, **kw))
 
     def _collect(self, rows, n, what, keep_dtype=False):
         """Per-invoke outputs -> one tensor with the units along dim -2 (fp32 unless `keep_dtype`)."""
@@ -179,7 +189,8 @@ class VLLMSyncBackend(VLLMBackend):
         return torch.stack(scores)
 
     def _step_rows(self, per_unit, new_tokens, what, keep_dtype=False):
-        """One per-step list per unit -> `[new_tokens, B, ...]`, fp32 unless `keep_dtype`."""
+        """One per-step list per unit -> `[new_tokens, ..., B, d]` (units along dim -2), fp32
+        unless `keep_dtype`."""
         import torch
 
         filled = [steps for steps in per_unit if steps is not None]
@@ -192,8 +203,8 @@ class VLLMSyncBackend(VLLMBackend):
             if len(mats) != new_tokens:
                 raise RuntimeError(f"vllm_sync {what} collected {len(mats)} per-step rows, "
                                    f"expected {new_tokens}")
-            stacks.append(torch.stack(mats, dim=0))                 # [new_tokens, 1, ...]
-        return torch.cat(stacks, dim=1)
+            stacks.append(torch.stack(mats, dim=0))                 # [new_tokens, ..., 1, d]
+        return torch.cat(stacks, dim=-2)
 
     def generate(self, model, prompts, build_step, *, new_tokens, bounded=True, keep_dtype=False,
                  tokens=False):
@@ -244,10 +255,10 @@ class VLLMSyncBackend(VLLMBackend):
         schedules together."""
         from vllm import SamplingParams
 
-        record_engine_stats(model.vllm_entrypoint.generate(
+        model.vllm_entrypoint.generate(
             prompts_of(units),
             SamplingParams(temperature=0.0, top_p=1, max_tokens=new_tokens, min_tokens=new_tokens),
-            use_tqdm=False))
+            use_tqdm=False)
 
     def last(self, t):
         return t[-1:, :]                          # flat [tokens, vocab] -> [1, vocab]

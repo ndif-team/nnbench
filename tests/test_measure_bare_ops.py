@@ -51,7 +51,10 @@ def test_harvest_writes_each_layer_at_its_offset(tmp_path):
     pinned = bare.pinned_buffer(30, 16, torch.float32, pin=False)
     assert pinned.numel() * 4 % bare.ALIGN == 0
     path = tmp_path / "harvest.bin"
-    bare.harvest_io(rows, pinned, str(path), layers=2, threads=3)
+    fd, direct = bare.open_harvest(str(path))
+    with bare.ThreadPoolExecutor(3) as pool:
+        bare.harvest_io(rows, pinned, fd, 2, pool, 3, direct)
+    bare.os.close(fd)
     size = pinned.numel() * 4
     data = path.read_bytes()
     assert len(data) == 2 * size
@@ -59,3 +62,78 @@ def test_harvest_writes_each_layer_at_its_offset(tmp_path):
         got = torch.frombuffer(bytearray(data[layer * size:layer * size + rows.numel() * 4]),
                                dtype=torch.float32)
         assert torch.equal(got.view(30, 16), rows)
+
+
+def test_the_clock_stops_on_the_device_sync_and_never_counts_the_rank_barrier():
+    events = []
+    bare.timed_ms(lambda: events.append("op"), lambda: events.append("before"),
+                  lambda: events.append("after"), trials=2, warmup=1)
+    assert events == ["op", "before", "op", "after", "before", "op", "after"]
+
+    rig = bare.Rig()
+    rig.world = 2                                       # as under torchrun, without a process group
+    barriers = []
+    import torch.distributed as dist
+    real = dist.barrier
+    dist.barrier = lambda: barriers.append(1)
+    try:
+        rig.before()
+        assert barriers == [1]
+        rig.sync_device()                               # what ends a timed call: no collective
+        assert barriers == [1]
+    finally:
+        dist.barrier = real
+
+
+def test_one_request_half_firing_fires_on_half_of_the_steps():
+    one = torch.tensor([0.3])
+    half = bare.step_thresholds(one, 0.5)
+    assert len(half) == bare.STEPS and sum(t == float("-inf") for t in half) == bare.STEPS // 2
+    assert bare.step_thresholds(one, 0.0) == float("inf")
+    assert bare.step_thresholds(one, 1.0) == float("-inf")
+    four = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    assert bare.step_thresholds(four, 0.5) == 1.5       # the two highest scores exceed it
+
+    early, late = torch.tensor([[1.0, 0.0]]), torch.ones(1, 2)
+    before = late.clone()
+    bare.monitor_steps(early, late, torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0]),
+                       tau=[float("inf"), float("-inf")], alpha=1.0, steps=2)
+    assert late[0, 1] > before[0, 1] and late[0, 0] == before[0, 0]     # the second step steered
+
+
+def test_a_short_write_is_continued_until_every_byte_is_written(tmp_path, monkeypatch):
+    path = tmp_path / "short.bin"
+    fd = bare.os.open(str(path), bare.os.O_WRONLY | bare.os.O_CREAT, 0o600)
+    real, calls = bare.os.pwrite, []
+
+    def short(fd, data, offset):
+        calls.append(len(data))
+        return real(fd, data[:3], offset)
+
+    monkeypatch.setattr(bare.os, "pwrite", short)
+    bare.write_all(fd, memoryview(b"0123456789"), 5)
+    monkeypatch.undo()
+    bare.os.close(fd)
+    assert calls == [10, 7, 4, 1] and path.read_bytes()[5:] == b"0123456789"
+
+
+def test_the_shape_of_a_multimodal_checkpoint_comes_from_its_text_config():
+    from types import SimpleNamespace as NS
+
+    text = NS(hidden_size=64, vocab_size=1000, num_hidden_layers=6)
+    assert bare.model_shape(NS(text_config=text)) == {"d": 64, "vocab": 1000, "n_layers": 6}
+    assert bare.model_shape(text, d=32, n_layers=2) == {"d": 32, "vocab": 1000, "n_layers": 2}
+
+
+def test_shapes_without_a_checkpoint_need_the_token_counts(tmp_path, capsys):
+    import pytest
+
+    with pytest.raises(SystemExit):
+        bare.main(["--d-model", "16", "--vocab", "50", "--layers", "2", "--parts", "operators",
+                   "--out", str(tmp_path / "o.json")])
+    assert "--span-tokens" in capsys.readouterr().err
+    assert bare.main(["--d-model", "16", "--vocab", "50", "--layers", "2", "--parts", "w1,w2_io",
+                      "--corpus-tokens", "20", "--trials", "1", "--io-dir", str(tmp_path),
+                      "--out", str(tmp_path / "o.json")]) == 0
+    record = json.loads((tmp_path / "o.json").read_text())
+    assert record["w2_io_ms"]["2"]["bytes"] == 2 * 20 * 16 * 4

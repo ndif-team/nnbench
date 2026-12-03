@@ -99,6 +99,48 @@ class TokenClock:
                            (self.last - self.first) * 1000.0 / later if later > 0 else None)
 
 
+def clocked_stream(generate):
+    """`generate`, an `AsyncLLM.generate` (bound, or the plain function taking the engine first),
+    reporting the token times of each generating request from the outputs its stream yields, whose
+    `token_ids` are cumulative. Every system's serving engine is clocked at this one boundary, the
+    engine's own token stream, so work a system does around the stream (registration before it,
+    collection after the final output) is in `request_ms` and outside the token times."""
+    import inspect
+
+    signature = inspect.signature(generate)
+
+    async def clocked(*args, **kwargs):
+        params = signature.bind(*args, **kwargs).arguments["sampling_params"]
+        clock = TokenClock() if (params.max_tokens or 0) > 1 else None
+        stream = generate(*args, **kwargs)
+        try:
+            async for output in stream:
+                if clock is not None:
+                    clock.seen(len(output.outputs[0].token_ids))
+                yield output
+        finally:
+            await stream.aclose()       # a consumer that stops early still ends the engine's stream
+        if clock is not None:
+            clock.finish()
+
+    return clocked
+
+
+def record_blocking_engine(llm) -> None:
+    """Report the token times of every blocking `vllm.LLM.generate` call on `llm`: the method is
+    wrapped on the engine object, so a plain call, a cell's call and the call a trace makes
+    underneath all report once. The engine must be built with `disable_log_stats=False`, else
+    its outputs carry no metrics and nothing is reported."""
+    generate = llm.generate
+
+    def generate_and_record(*args, **kwargs):
+        outputs = generate(*args, **kwargs)
+        record_engine_stats(outputs)
+        return outputs
+
+    llm.generate = generate_and_record
+
+
 def record_engine_stats(outputs) -> None:
     """Report the token times vLLM measured itself for finished requests: `RequestOutput.metrics`
     (vllm/v1/metrics/stats.py `RequestStateStats`: the first token's latency from arrival, and the

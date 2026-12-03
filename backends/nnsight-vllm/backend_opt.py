@@ -22,8 +22,7 @@ import threading
 
 from isb.backends.base import prompts_of
 from isb.backends.vllm_async import VLLMAsyncBackend, clock_engine
-from isb.backends.vllm_sync import VLLMSyncBackend
-from isb.perf.load import record_engine_stats
+from isb.backends.vllm_sync import VLLMSyncBackend, blocking_stats
 from isb.jobs.session import spec_taps
 from isb.runs import EngineConfig, RunConfig
 
@@ -125,13 +124,12 @@ class NnsightOptBackend(_InstalledEdits, VLLMSyncBackend):
         from nnsight.modeling.vllm import VLLM
 
         self._attached = {}
-        model = VLLM(repo, mode="sync", dispatch=True,
-                     gpu_memory_utilization=self.gpu_memory_utilization, **self._model_kwargs())
-        return model
+        return blocking_stats(VLLM(repo, mode="sync", dispatch=True, disable_log_stats=False,
+                                   gpu_memory_utilization=self.gpu_memory_utilization,
+                                   **self._model_kwargs()))
 
     def _finish(self, result):
-        record_engine_stats(result)     # the blocking engine's own token times, where it keeps them
-        return result
+        return result       # token times are reported where the engine returns (`blocking_stats`)
 
     def _clear(self, handle) -> None:
         handle.clear()

@@ -33,15 +33,16 @@ gen_steering = Workload(
 # How the per-step write's cost grows with the number of layers written: the steer at each of the
 # first k layers at every step of a 64-token decode, for k of 1, 4, 16 and every layer below the
 # final (readout) layer. Each layer adds `alpha / k` times each token's own norm there, the live
-# norm-relative write every system under comparison has. Baseline and effect check sit at the
-# first layer, which every row steers.
+# norm-relative write every system under comparison has. The rows steer at alpha 1: alpha 6 over
+# many layers drives the norm-scaled bf16 stream nonfinite. Baseline and effect check sit at the
+# first layer, which every row steers; the effect check keeps alpha 6 at that one layer.
 _FIRST = FirstLayers(count=1)
 _LIVE = {**_ROME, "scale_by": "token_norm"}
 gen_steering_layers = Workload(
     name="gen_steering_layers", methodology="gen_steering",
     rows=tuple(
         Row(f"add toward ' Rome' at {where}, every step, scaled by each token's norm",
-            {**_LIVE, "alpha": 6.0, "layers": layers})
+            {**_LIVE, "alpha": 1.0, "layers": layers})
         for where, layers in (
             ("the first layer", FirstLayers(count=1, below_final=True)),
             ("each of the first 4 layers", FirstLayers(count=4, below_final=True)),

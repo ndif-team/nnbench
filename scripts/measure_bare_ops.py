@@ -62,17 +62,19 @@ def layer_counts(n_layers):
     return sorted({k for k in (1, 4, 16) if k < n_layers} | {n_layers})
 
 
-def timed_ms(fn, sync, *, trials, warmup=2):
-    """Median wall time of `fn()` in ms over `trials` calls after `warmup`, the device
-    synchronized (`sync()`) before the clock starts and before it stops."""
+def timed_ms(fn, before, after, *, trials, warmup=2):
+    """Median wall time of `fn()` in ms over `trials` calls after `warmup`. `before()` runs
+    ahead of the clock (the ranks aligned, the device synchronized) and `after()` inside it,
+    before the clock stops (the device synchronized only, so no collective of the harness is
+    counted in an operation's time)."""
     for _ in range(warmup):
         fn()
     times = []
     for _ in range(trials):
-        sync()
+        before()
         start = time.perf_counter()
         fn()
-        sync()
+        after()
         times.append((time.perf_counter() - start) * 1e3)
     return statistics.median(times)
 
@@ -93,18 +95,34 @@ class Rig:
         if self.world > 1:
             import torch.distributed as dist
 
+            if self.cuda:
+                # NCCL builds its communicator on the process's current device: without this
+                # every rank would open GPU 0
+                torch.cuda.set_device(local)
             dist.init_process_group("nccl" if self.cuda else "gloo")
 
     def randn(self, *shape):
         return torch.randn(*shape, generator=self.generator).to(self.device, self.dtype)
 
-    def sync(self):
+    def before(self):
+        """Ahead of a timed call: every rank at this point, and this rank's device idle."""
         if self.world > 1:
             import torch.distributed as dist
 
             dist.barrier()
+        self.sync_device()
+
+    def sync_device(self):
+        """This rank's queued GPU work done: what ends a timed call, and what brackets a call
+        only rank 0 makes (a barrier there would wait on ranks that never reach it)."""
         if self.cuda:
             torch.cuda.synchronize(self.device)
+
+    def close(self):
+        if self.world > 1:
+            import torch.distributed as dist
+
+            dist.destroy_process_group()
 
 
 # ---- the operations ----------------------------------------------------------------------------
@@ -117,14 +135,32 @@ def steer_steps(rows, direction, alpha=6.0, steps=STEPS):
 
 def monitor_steps(early, late, probe, direction, tau, alpha=6.0, steps=STEPS):
     """W5: per step, score each newest row at the probed layer; steer the fired rows at the
-    written layer and copy them to the host (the monitor's log). No row fired: the score only."""
-    for _ in range(steps):
-        fired = early.float() @ probe > tau
+    written layer and copy them to the host (the monitor's log). No row fired: the score only.
+    `tau` is one threshold, or one per step (`step_thresholds`)."""
+    for step in range(steps):
+        fired = early.float() @ probe > (tau[step] if isinstance(tau, list) else tau)
         if not bool(fired.any()):
             continue
         steered = late + (alpha * late.norm(dim=-1, keepdim=True)) * direction
         late.copy_(torch.where(fired[:, None], steered, late))
         steered[fired].cpu()
+
+
+def step_thresholds(scores, rate, steps=STEPS):
+    """The monitor's threshold for `rate` of the requests firing, given their probe scores in
+    ascending order: the value the `round(rate * B)` highest scores exceed, at every step. One
+    request cannot half fire, so at B=1 a rate strictly between 0 and 1 fires the request on
+    that share of the steps instead (every other step for a half), one threshold per step."""
+    b = len(scores)
+    if b == 1 and 0.0 < rate < 1.0:
+        firing = [int((s + 1) * rate) > int(s * rate) for s in range(steps)]
+        return [float("-inf") if fires else float("inf") for fires in firing]
+    fire = round(rate * b)
+    if fire == 0:
+        return float("inf")
+    if fire == b:
+        return float("-inf")
+    return float((scores[b - fire - 1] + scores[b - fire]) / 2)
 
 
 class Unembed:
@@ -157,8 +193,9 @@ class Unembed:
 
     def top1_reduced(self, rows):
         """Top-1 ids `[rows]` without moving the logits: each rank's best value and id, the value
-        reduced by MAX and then the id of the rank that holds it."""
-        value, index = self._local(rows).float().max(-1)
+        reduced by MAX and then the id of the rank that holds it. The logits stay in the engine's
+        dtype, as `top1` reduces them: an fp32 copy of the slice would be this path's own cost."""
+        value, index = self._local(rows).max(-1)
         best = value.clone()
         self.dist.all_reduce(best, op=self.dist.ReduceOp.MAX)
         owner = torch.where(value == best, index + self.offset, torch.full_like(index, -1))
@@ -174,33 +211,40 @@ class Unembed:
     chunk_rows = None
 
 
-def harvest_io(layer_rows, pinned, path, layers, threads):
-    """W2: `layers` times, copy one layer's `[tokens, d]` to the pinned buffer and write it to
-    `path` from `threads` threads at aligned offsets. Returns whether O_DIRECT was used."""
+def open_harvest(path):
+    """The harvest file's descriptor and whether it is open with O_DIRECT; tmpfs and some
+    overlays refuse it, and the file is then opened buffered."""
+    try:
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o600), True
+    except OSError:
+        return os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), False
+
+
+def write_all(fd, data, offset):
+    """`os.pwrite` until every byte of `data` is at `offset`: one call may write fewer."""
+    while len(data):
+        written = os.pwrite(fd, data, offset)
+        data, offset = data[written:], offset + written
+
+
+def harvest_io(layer_rows, pinned, fd, layers, pool, threads, direct):
+    """W2: `layers` times, copy one layer's `[tokens, d]` to the pinned buffer and write it to the
+    open file `fd` from `threads` threads of `pool` at aligned offsets. A file open without
+    O_DIRECT is flushed to the device before the call returns. The file and the pool are opened
+    by the caller, outside the timed call."""
     flat = pinned.view(-1)
     used = layer_rows.numel()
     data = memoryview(flat.view(torch.int16).numpy()).cast("B") if pinned.element_size() == 2 \
         else memoryview(flat.numpy()).cast("B")
     size = len(data)                                        # a multiple of ALIGN
     span = -(-size // threads // ALIGN) * ALIGN
-    direct = True
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o600)
-    except OSError:                                         # tmpfs and some overlays refuse it
-        direct = False
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        with ThreadPoolExecutor(threads) as pool:
-            for layer in range(layers):
-                flat[:used].view_as(layer_rows).copy_(layer_rows)
-                base = layer * size
-                list(pool.map(lambda start: os.pwrite(fd, data[start:start + span], base + start),
-                              range(0, size, span)))
-        if not direct:
-            os.fsync(fd)
-    finally:
-        os.close(fd)
-    return direct
+    for layer in range(layers):
+        flat[:used].view_as(layer_rows).copy_(layer_rows)
+        base = layer * size
+        list(pool.map(lambda start: write_all(fd, data[start:start + span], base + start),
+                      range(0, size, span)))
+    if not direct:
+        os.fsync(fd)
 
 
 def pinned_buffer(tokens, d, dtype, pin):
@@ -232,7 +276,7 @@ def measure(rig, *, d, vocab, n_layers, span_tokens, corpus_tokens, trials=10,
                     "steps": STEPS, "layer_counts": ks}}
 
     def ms(fn):
-        return timed_ms(fn, rig.sync, trials=trials)
+        return timed_ms(fn, rig.before, rig.sync_device, trials=trials)
 
     with torch.no_grad():
         if "w1" in parts:
@@ -247,10 +291,7 @@ def measure(rig, *, d, vocab, n_layers, span_tokens, corpus_tokens, trials=10,
                 scores = (early.float() @ probe).sort().values
                 per_rate = {}
                 for name, rate in (("none", 0.0), ("half", 0.5), ("all", 1.0)):
-                    fire = round(rate * b)
-                    # the threshold that the `fire` highest scores exceed
-                    tau = (float("inf") if fire == 0 else float("-inf") if fire == b
-                           else float((scores[b - fire - 1] + scores[b - fire]) / 2))
+                    tau = step_thresholds(scores, rate)
                     per_rate[name] = ms(lambda: monitor_steps(early, late, probe, direction, tau,
                                                               1e-3))
                 out["w5_ms_per_64_steps"][str(b)] = per_rate
@@ -284,17 +325,24 @@ def measure(rig, *, d, vocab, n_layers, span_tokens, corpus_tokens, trials=10,
             layer_rows = rig.randn(corpus_tokens, d)
             pinned = pinned_buffer(corpus_tokens, d, rig.dtype, rig.cuda)
             out["w2_io_ms"] = {"tokens": corpus_tokens, "threads": io_threads}
-            with tempfile.TemporaryDirectory(dir=io_dir) as scratch:
-                path = os.path.join(scratch, "harvest.bin")
-                for k in ks:
-                    direct = []
-                    per_k = timed_ms(lambda: direct.append(
-                        harvest_io(layer_rows, pinned, path, k, io_threads)),
-                        rig.sync if rig.world == 1 else lambda: None, trials=max(1, trials // 3),
-                        warmup=1)
-                    out["w2_io_ms"][str(k)] = {
-                        "ms": per_k, "o_direct": all(direct),
-                        "bytes": k * layer_rows.numel() * layer_rows.element_size()}
+            with tempfile.TemporaryDirectory(dir=io_dir) as scratch, \
+                    ThreadPoolExecutor(io_threads) as pool:
+                fd, direct = open_harvest(os.path.join(scratch, "harvest.bin"))
+                if not direct:
+                    print(f"[bare-ops] WARNING: {scratch} refuses O_DIRECT; the harvest is written "
+                          f"through the page cache with an fsync, which is NOT the export store's "
+                          f"path. Pass --io-dir on the NVMe array.", file=sys.stderr, flush=True)
+                try:
+                    for k in ks:
+                        # only rank 0 writes, so the call is bracketed by its own device alone
+                        per_k = timed_ms(
+                            lambda: harvest_io(layer_rows, pinned, fd, k, pool, io_threads, direct),
+                            rig.sync_device, rig.sync_device, trials=max(1, trials // 3), warmup=1)
+                        out["w2_io_ms"][str(k)] = {
+                            "ms": per_k, "o_direct": direct,
+                            "bytes": k * layer_rows.numel() * layer_rows.element_size()}
+                finally:
+                    os.close(fd)
     return out
 
 
@@ -309,6 +357,21 @@ def token_counts(repo, source, n=256):
     return [len(ids) for ids in tokenizer(list(load_data(DataRef(source, n))[0]))["input_ids"]]
 
 
+def default_io_dir():
+    """Where the harvest file goes unless `--io-dir` says: /scratch/tmp on a host with /scratch
+    (the NVMe array, which takes O_DIRECT), else None, the system temp dir."""
+    return Path("/scratch/tmp") if Path("/scratch").is_dir() else None
+
+
+def model_shape(config, d=None, vocab=None, n_layers=None):
+    """Hidden size, vocabulary and layer count of a checkpoint's config, each replaced by the
+    argument given for it. A multimodal checkpoint keeps the language model's under `text_config`."""
+    if hasattr(config, "text_config"):
+        config = config.text_config
+    return {"d": d or config.hidden_size, "vocab": vocab or config.vocab_size,
+            "n_layers": n_layers or config.num_hidden_layers}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", help="checkpoint whose config and tokenizer give the shapes")
@@ -320,7 +383,9 @@ def main(argv=None):
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--trials", type=int, default=10)
     ap.add_argument("--io-threads", type=int, default=8)
-    ap.add_argument("--io-dir", help="directory the harvest file is written in (default: the temp dir)")
+    ap.add_argument("--io-dir", type=Path, default=default_io_dir(),
+                    help="directory the harvest file is written in (default: /scratch/tmp where "
+                         "/scratch exists, the NVMe array, else the temp dir)")
     ap.add_argument("--parts", default="w1,w5,w3,operators,w2_io")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
@@ -331,22 +396,32 @@ def main(argv=None):
             ap.error("give --repo, or all of --d-model, --vocab and --layers")
         from transformers import AutoConfig
 
-        config = AutoConfig.from_pretrained(args.repo)
-        shape = {"d": args.d_model or config.hidden_size, "vocab": args.vocab or config.vocab_size,
-                 "n_layers": args.layers or config.num_hidden_layers}
+        shape = model_shape(AutoConfig.from_pretrained(args.repo), args.d_model, args.vocab,
+                            args.layers)
     parts = tuple(args.parts.split(","))
     spans, corpus = [args.span_tokens or 0], args.corpus_tokens
+    if not args.repo:           # the token counts come from the checkpoint's tokenizer
+        if "operators" in parts and not args.span_tokens:
+            ap.error("the operators part needs --repo or --span-tokens")
+        if "w2_io" in parts and not corpus:
+            ap.error("the w2_io part needs --repo or --corpus-tokens")
     if "operators" in parts and not args.span_tokens:
         spans = token_counts(args.repo, "ultrachat")
     if "w2_io" in parts and not corpus:
         corpus = sum(token_counts(args.repo, "wikitext_raw"))
+    if args.io_dir is not None:
+        args.io_dir.mkdir(parents=True, exist_ok=True)
     rig = Rig(args.dtype)
-    record = measure(rig, **shape, span_tokens=spans, corpus_tokens=corpus, trials=args.trials,
-                     io_threads=args.io_threads, io_dir=args.io_dir, parts=parts)
-    if rig.rank == 0:
-        record["meta"]["repo"] = args.repo
-        args.out.write_text(json.dumps(record, indent=1))
-        print(f"[bare-ops] {args.out}")
+    try:
+        record = measure(rig, **shape, span_tokens=spans, corpus_tokens=corpus,
+                         trials=args.trials, io_threads=args.io_threads, io_dir=args.io_dir,
+                         parts=parts)
+        if rig.rank == 0:
+            record["meta"]["repo"] = args.repo
+            args.out.write_text(json.dumps(record, indent=1))
+            print(f"[bare-ops] {args.out}")
+    finally:
+        rig.close()
     return 0
 
 

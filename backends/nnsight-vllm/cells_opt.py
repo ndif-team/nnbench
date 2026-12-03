@@ -53,6 +53,13 @@ def _ensure(be, key):
     return False
 
 
+def _idx(model, layer, layers):
+    """The layers a call edits or reads (`layers` replaces `layer`) as nonnegative indices, so a
+    negative index and its positive form share one installed edit."""
+    n = len(model.model.layers)
+    return tuple(i % n for i in ((layer,) if layers is None else layers))
+
+
 def _steps(rows, new_tokens):
     """One request's per-step rows -> `[new_tokens, vocab]`."""
     if len(rows) != new_tokens:
@@ -144,7 +151,7 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
     n = len(blocks)
     idx = None if read is None else tuple(i % n for i in read)
     exporting = be.export_dir is not None and not check
-    key = ("activation_harvest", layer, idx, exporting)
+    key = ("activation_harvest", None if layer is None else layer % n, idx, exporting)
     if exporting:
         if not _ensure(be, key):
             with model.edit(name=EDIT) as (tracer, edit):
@@ -180,9 +187,10 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
 
 @cell("gen_capture", family="llama", backend="nnsight_opt")
 def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export=True,
-                bound="bounded", residual=None):
+                bound="bounded", residual=None, check=False):
     """`layers` replaces `layer`: each step saves the newest fused row after each listed layer,
-    `[new_tokens, B, len(layers), d]`."""
+    `[new_tokens, len(layers), B, d]`. A timed call returns the rows in the engine's dtype, a
+    check call in fp32."""
     import nnsight
     from isb.methodologies.gen_steering import _check_bound
     from isb.methodologies.observations import record_resolved
@@ -193,7 +201,7 @@ def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
     attach = be.attach
-    idx = (layer,) if layers is None else tuple(layers)
+    idx = _idx(model, layer, layers)
     key = ("gen_capture", idx, attach)
     if not _ensure(be, key):
         blocks = [model.model.layers[i] for i in idx]
@@ -216,9 +224,9 @@ def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export
     saves = be.run_edit(model, units, max_tokens=new_tokens)
     # each request saved one [1, d] row per step and layer, steps outermost
     out = torch.stack([torch.cat(s["rows"], dim=0) for s in saves], dim=1)   # [steps * K, B, d]
-    if layers is None:
-        return out
-    return out.reshape(new_tokens, len(idx), *out.shape[1:]).transpose(1, 2)
+    if layers is not None:
+        out = out.reshape(new_tokens, len(idx), *out.shape[1:])              # [steps, K, B, d]
+    return out.float() if check else out
 
 
 @cell("steering", family="llama", backend="nnsight_opt")
@@ -229,7 +237,7 @@ def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="
     before the edit is installed (`calibrated_strengths`). A timed call returns the token each
     steered request generated, `[B, 1]`; a check call's edit also saves the engine logits,
     `[B, vocab]`. At `alpha=0` a timed call is the plain request, with no edit installed."""
-    idx = (layer,) if layers is None else tuple(layers)
+    idx = _idx(model, layer, layers)
     if alpha == 0 and not check:
         be.clear_edit()
         return be.run_edit(model, units, tokens=True)
@@ -280,7 +288,7 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
     attach = be.attach
-    idx = (layer,) if layers is None else tuple(layers)
+    idx = _idx(model, layer, layers)
     share = alpha / len(idx)
     key = ("gen_steering", idx, target, alpha, scale_by, check, attach)
     if not _ensure(be, key):
@@ -508,7 +516,7 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
     if target == "none" and not check:
         be.clear_edit()
         return be.run_edit(model, units, tokens=True)
-    key = ("ablation", layer, target, check)
+    key = ("ablation", layer % len(model.model.layers), target, check)
     if not _ensure(be, key):
         block = model.model.layers[layer]
         sub = block.mlp if target in ("mlp", "none") else block.self_attn

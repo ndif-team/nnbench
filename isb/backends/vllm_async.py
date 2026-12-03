@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 
-from ..perf.load import TokenClock
+from ..perf.load import clocked_stream
 from .base import prompts_of
 from .vllm_base import VLLMBackend
 
@@ -20,22 +20,7 @@ def clock_engine(model):
     (nnsight modeling/vllm: `AsyncVLLMBackend`, `VLLM._generate_async`), is wrapped on the engine
     object to time the outputs it yields, whose `token_ids` are cumulative. Returns `model`."""
     engine = model.vllm_entrypoint
-    generate = engine.generate
-
-    async def clocked(prompt, sampling_params, request_id, **kwargs):
-        clock = TokenClock() if (sampling_params.max_tokens or 0) > 1 else None
-        stream = generate(prompt, sampling_params, request_id, **kwargs)
-        try:
-            async for output in stream:
-                if clock is not None:
-                    clock.seen(len(output.outputs[0].token_ids))
-                yield output
-        finally:
-            await stream.aclose()       # a consumer that stops early still ends the engine's stream
-        if clock is not None:
-            clock.finish()
-
-    engine.generate = clocked
+    engine.generate = clocked_stream(engine.generate)
     return model
 
 _SAMPLING = {"temperature": 0.0, "top_p": 1, "max_tokens": 1}
@@ -280,7 +265,7 @@ class VLLMAsyncBackend(VLLMBackend):
             return self._extract_step_rows(await self._finished(tracer), new_tokens, "generation",
                                            keep_dtype or tokens)
 
-        return torch.cat(self._gather([one(p) for p in prompts]), dim=1)
+        return torch.cat(self._gather([one(p) for p in prompts]), dim=-2)    # units along dim -2
 
     def generate_patch(self, model, source_prompts, base_prompts, capture, inject, build_step,
                        *, new_tokens, bounded=True, keep_dtype=False, tokens=False):

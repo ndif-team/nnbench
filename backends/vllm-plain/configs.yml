@@ -85,3 +85,6 @@ configs:
   0-33-0/ep2: {image: 0-33-0, options: {<<: *unchunked33, tensor_parallel_size: 2, enable_expert_parallel: true}, gpus: 2}
   0-33-0/ep4: {image: 0-33-0, options: {<<: *unchunked33, tensor_parallel_size: 4, enable_expert_parallel: true}, gpus: 4}
   0-33-0/ep8: {image: 0-33-0, options: {<<: *unchunked33, tensor_parallel_size: 8, enable_expert_parallel: true}, gpus: 8}
+  0-33-0/eager/ep2: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true, tensor_parallel_size: 2, enable_expert_parallel: true}, gpus: 2}
+  0-33-0/eager/ep4: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true, tensor_parallel_size: 4, enable_expert_parallel: true}, gpus: 4}
+  0-33-0/eager/ep8: {image: 0-33-0, options: {<<: *unchunked33, enforce_eager: true, tensor_parallel_size: 8, enable_expert_parallel: true}, gpus: 8}

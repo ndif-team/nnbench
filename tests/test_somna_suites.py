@@ -50,6 +50,14 @@ def test_layer_count_rows_resolve_to_one_four_sixteen_and_every_layer():
     assert kept == [1, 4, 12] and [s["label"] for s in skipped] == ["first 16 layers, last token"]
     with pytest.raises(NotApplicable):
         FirstLayers(count=16).resolve(12)
+    # a count above the layers a write may touch is refused, never cut to fewer layers
+    with pytest.raises(NotApplicable):
+        FirstLayers(count=16, below_final=True).resolve(12)
+    with pytest.raises(NotApplicable):
+        FirstLayers(count=12, below_final=True).resolve(12)
+    assert FirstLayers(count=11, below_final=True).resolve(12) == list(range(11))
+    assert FirstLayers(1.0, below_final=True).resolve(12) == list(range(11))    # a fraction is capped
+    assert FirstLayers(1.0).resolve(12) == list(range(12))
     for workload in ("gen_steering_layers", "gen_readout_layers"):
         spec, _ = instantiate(WORKLOADS[workload], "llama3.1-8b")
         assert [r.new_tokens for r in spec.regimes] == [64]
@@ -80,9 +88,9 @@ def test_decode_cells_write_and_read_every_listed_layer():
     one = _newest(_Last(), read, "plain", 1, None)
     assert one.shape == (2, 4) and torch.equal(one, read[1].output[:, -1])
     many = _newest(_Last(), read, "plain", None, [0, 2])
-    assert many.shape == (2, 2, 4)                                         # [B, K, d]
-    assert torch.equal(many[:, 0], read[0].output[:, -1])
-    assert torch.equal(many[:, 1], read[2].output[:, -1])
+    assert many.shape == (2, 2, 4)                                         # [K, B, d]
+    assert torch.equal(many[0], read[0].output[:, -1])
+    assert torch.equal(many[1], read[2].output[:, -1])
 
 
 def _by_name(suite):
@@ -145,7 +153,22 @@ def test_eq2_suites_run_eager_engines_at_the_stated_points():
             options = config(backend).options
             if backend.startswith("vllm-plain"):
                 assert options["enforce_eager"] is True, backend
+            assert options.get("enforce_eager", True) is not False, backend
             assert "taps" not in options, backend           # nnsight builds eager without taps
+            assert options.get("backend") != "vllm-static", backend   # interp-engine's graph mode
+            assert "static_points" not in options, backend
+    for name in ("somna-eq2-coalesce", "somna-eq2-k-sweep"):
+        backends = set(SUITES[name].backends)
+        # the trace cells and the installed-edit cells, attached and inline, each with and without
+        # coalescing, beside the eager plain engine of their release
+        assert {"nnsight-vllm/paper", "nnsight-vllm/paper/no-coalesce", "nnsight-vllm/paper/opt",
+                "nnsight-vllm/paper/opt/no-coalesce", "nnsight-vllm/paper/opt/inline",
+                "nnsight-vllm/paper/opt/inline/no-coalesce",
+                "vllm-plain/0-33-0/eager"} <= backends, name
+    for attach, coalesce in ((True, True), (True, False), (False, True), (False, False)):
+        name = "paper/opt" + ("" if attach else "/inline") + ("" if coalesce else "/no-coalesce")
+        options = config(f"nnsight-vllm/{name}").options
+        assert options.get("attach", True) is attach and options.get("coalesce", True) is coalesce
     coalesce = _by_name("somna-eq2-coalesce")
     assert set(coalesce) == {"logit_lens/llama3.1-8b@ultrachat",
                              "activation_harvest/llama3.1-8b@wikitext_raw",
@@ -166,7 +189,8 @@ def test_eq2_suites_run_eager_engines_at_the_stated_points():
                       "gen_readout_layers": [1, 4, 16, 32],
                       "activation_harvest_layers": [1, 4, 16, 32]}
     assert {s.regimes[0].new_tokens for s in sweep if s.name.startswith("gen_")} == {64}
-    assert {"nnsight-vllm/paper/opt", "interp-engine-vllm/1-14-3/static/sites",
+    # interp-engine on its eager backend, beside the eager plain engine of the release it runs on
+    assert {"interp-engine-vllm/1-14-3", "vllm-plain/0-28-0/eager",
             "nnsight-hf/0-8-1"} <= set(SUITES["somna-eq2-k-sweep"].backends)
 
 

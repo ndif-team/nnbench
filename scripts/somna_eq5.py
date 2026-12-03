@@ -173,13 +173,21 @@ def pollution(reference, observed):
     return 100.0 * sum(r != o for r, o in zip(reference, observed)) / len(reference)
 
 
-def docker_argv(image, gpu, out_dir, spec_json, out_name, script="scripts/somna_eq5.py"):
+def docker_argv(image, gpu, out_dir, spec_json, out_name, script="scripts/somna_eq5.py",
+                cpuset=None):
     """One point of `script` in its own container: the repo read-only, the model cache volume,
-    one GPU."""
+    one GPU, and what the benchmark's Compose services give a job (backends/*/compose.yml): the
+    CPUs of the GPU's NUMA slot (`cpuset`, by default `isb.jobs.local.numa_placement`; no
+    confinement when the host's topology is unknown), a named user and the compile thread count."""
+    if cpuset is None:
+        from isb.jobs.local import numa_placement
+
+        cpuset = numa_placement([gpu])[0]
     env = {"PYTHONPATH": "/workspace", "PYTHONDONTWRITEBYTECODE": "1", "HF_HOME": "/models",
            "HF_HUB_CACHE": "/models/hub", "XDG_CACHE_HOME": "/tmp/cache", "VLLM_CACHE_ROOT":
            "/tmp/vllm", "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor",
-           "TRITON_CACHE_DIR": "/tmp/triton", "FLASHINFER_WORKSPACE_BASE": "/tmp"}
+           "TRITON_CACHE_DIR": "/tmp/triton", "FLASHINFER_WORKSPACE_BASE": "/tmp",
+           "USER": "isb", "TORCHINDUCTOR_COMPILE_THREADS": "8"}
     for key in ("HF_TOKEN", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
         if key in os.environ:
             env[key] = os.environ[key]
@@ -187,6 +195,8 @@ def docker_argv(image, gpu, out_dir, spec_json, out_name, script="scripts/somna_
             "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/workspace",
             "-v", f"{ROOT}:/workspace:ro", "-v", f"{Path(out_dir).resolve()}:/output",
             "-v", f"{os.environ.get('ISB_MODEL_CACHE', 'isb-model-cache')}:/models"]
+    if cpuset:
+        argv += ["--cpuset-cpus", cpuset]
     for key, value in env.items():
         argv += ["-e", f"{key}={value}"]
     return argv + ["--entrypoint", "python3", image, script, "point",
@@ -217,8 +227,11 @@ def _prompt(tokenizer, system, i):
     return {"prompt_token_ids": system + _ids(tokenizer, _OTHER, SUFFIX_TOKENS, offset=7 * i)}
 
 
+# Every engine of every part is built with these, the scheduler budget stated so that it does not
+# follow the entrypoint: `vllm.LLM`, AsyncLLM and nnsight's `VLLM` derive different defaults for
+# `max_num_batched_tokens` when it is left out.
 _COMMON = {"dtype": "bfloat16", "gpu_memory_utilization": 0.85, "max_model_len": 4096,
-           "enable_chunked_prefill": False}
+           "enable_chunked_prefill": False, "max_num_batched_tokens": 16384, "max_num_seqs": 256}
 
 
 def _chat(n):
@@ -356,8 +369,10 @@ def run_prefix(spec):
         _install_steer(model, [layer], _direction(spec, tok) * alpha_norm)
 
     def adhoc(prompt):
+        # `edits=[]`: the trace runs its own block alone, as the mixed panel's ad-hoc tenant
+        # does; without it the installed steering edit would run on the request as well
         block = model.model.layers[layer]
-        with model.trace(prompt, max_tokens=1, temperature=0.0):
+        with model.trace(prompt, edits=[], max_tokens=1, temperature=0.0):
             block.output[0][-1:].clone().save()
 
     classes = {"unhooked": lambda p: _plain(model, [p], 1, edits=[] if somna else None)}
@@ -500,12 +515,20 @@ def _lens_tenants(spec, run, n):
     engine, plain = _plain_tenants(spec, run, n, eager=True)
     direction = _direction(spec, AutoTokenizer.from_pretrained(spec["repo"]))
     probe = _probe_vector(direction)
+    # Each hook moves its vector to the stream's device and dtype once and keeps it, as the
+    # nnsight edits do (`steer.moved`, `probe.moved`); the probe's product runs in the stream's
+    # dtype on both systems.
+    steer_moved, probe_moved = [], []
 
     def steer(ctx, h):
-        return h + direction.to(device=h.device, dtype=h.dtype)
+        if not steer_moved:
+            steer_moved.append(direction.to(device=h.device, dtype=h.dtype))
+        return h + steer_moved[0]
 
     def score(ctx, h):
-        ctx.saved.setdefault("scores", []).append((h[-1:].float() @ probe.to(h.device)).cpu())
+        if not probe_moved:
+            probe_moved.append(probe.to(device=h.device, dtype=h.dtype))
+        ctx.saved.setdefault("scores", []).append((h[-1:] @ probe_moved[0]).cpu())
 
     def read(ctx, h):
         ctx.saved.setdefault("rows", []).append(h[-1:].cpu())
@@ -518,6 +541,11 @@ def _lens_tenants(spec, run, n):
         await plain(prompt, program,
                     None if program == "unhooked" else {"apply_hooks": [hooks[program]]})
 
+    # The plugin installs its layer hooks on the first hooked request and keeps them for every
+    # later forward (`_activations_plugin.py`, `install_hooks`). One untimed hooked request puts
+    # the engine in that state before the first share, so the all-unhooked share is measured on
+    # the engine the other shares run on.
+    run(submit("The", "readout"))
     return engine, submit
 
 
@@ -603,19 +631,32 @@ def run_mixed(spec):
         return list(records), time.perf_counter() - start
 
     result = {"programs": spec["programs"], "by_fraction": {}}
-    for fraction in spec["fractions"]:
-        programs = tenants(fraction, batch, spec["programs"])
-        loop.run_until_complete(one_pass(programs))                 # warm-up
-        passes = [loop.run_until_complete(one_pass(programs)) for _ in range(spec["trials"])]
-        short = [r for records, _ in passes for r in records if r["tokens"] != n]
-        if short:
-            raise RuntimeError(f"{len(short)} requests were clocked for other than {n} tokens "
-                               f"(first: {short[0]['program']}, {short[0]['tokens']})")
-        result["by_fraction"][str(fraction)] = tenant_summary(passes)
+    try:
+        for fraction in spec["fractions"]:
+            programs = tenants(fraction, batch, spec["programs"])
+            loop.run_until_complete(one_pass(programs))                 # warm-up
+            passes = [loop.run_until_complete(one_pass(programs)) for _ in range(spec["trials"])]
+            short = [r for records, _ in passes for r in records if r["tokens"] != n]
+            if short:
+                raise RuntimeError(f"{len(short)} requests were clocked for other than {n} tokens "
+                                   f"(first: {short[0]['program']}, {short[0]['tokens']})")
+            result["by_fraction"][str(fraction)] = tenant_summary(passes)
+    finally:
+        engine.shutdown()                            # AsyncLLM: its engine core and its GPU
+        loop.close()
     return result
 
 
 RUNNERS = {"taps": run_taps, "prefix": run_prefix, "ast": run_ast, "mixed": run_mixed}
+
+
+def sweep_record(image, lens_image, records, failed, *, local=False):
+    """`eq5.json`: the points with the image each ran in, the vLLM-Lens point's own image beside
+    the paper image. A `--local` sweep ran in the caller's environment, so it names no image."""
+    images = {} if local else {"image": image}
+    if not local and any(r["spec"]["engine"] == "vllm-lens" for r in records):
+        images["vllm_lens_image"] = lens_image
+    return {**images, "points": records, "failed": failed}
 
 
 # ---- command line -------------------------------------------------------------------------------
@@ -664,8 +705,8 @@ def main(argv=None):
             continue
         records.append(json.loads((args.out / name).read_text()))
     if not args.dry_run:
-        (args.out / "eq5.json").write_text(json.dumps({"image": image, "points": records,
-                                                        "failed": failed}, indent=1))
+        (args.out / "eq5.json").write_text(json.dumps(sweep_record(
+            image, config(LENS_CONFIG).tag, records, failed, local=args.local), indent=1))
         print(f"[eq5] {len(records)} points, {len(failed)} failed: {args.out / 'eq5.json'}")
     return 1 if failed else 0
 

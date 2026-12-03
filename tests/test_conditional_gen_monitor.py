@@ -134,6 +134,22 @@ def test_interp_engine_static_sites_follow_the_layers_a_case_reads():
     lens = instantiate(WORKLOADS["logit_lens"], "llama3.1-70b")[0]
     assert spec_static_points(lens) == "auto"                               # every layer read
     assert MODELS["llama3.1-405b-fp8"].n_layers == 126
+    # a read-only case taps the layers it reads and no readout layer beyond them
+    capture = instantiate(WORKLOADS["gen_capture"], "llama3.1-70b")[0]
+    read = {t.params["layer"] % 80 for t in capture.tasks if "layer" in t.params}
+    assert read and 79 not in read
+    assert spec_static_points(capture) == [f"resid_post.{i}" for i in sorted(read)]
+
+
+def test_interp_engine_warms_up_on_a_point_its_static_engine_serves(monkeypatch):
+    import importlib
+
+    backend = importlib.import_module("backends.interp-engine-vllm.backend")
+    for options, point in (({"static_points": ["resid_post.40", "resid_post.79"]}, "resid_post.40"),
+                           ({"static_points": "auto"}, "resid_post.31"), ({}, "resid_post.31")):
+        be = backend.InterpEngineBackend.__new__(backend.InterpEngineBackend)
+        be.engine_options = options
+        assert be.warmup_point(32) == point
 
 
 class _Tok:

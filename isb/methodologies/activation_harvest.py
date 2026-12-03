@@ -138,7 +138,9 @@ def activation_harvest_vllm(be, model, m, units, *, layer=None, export=True, res
         if read is None:
             return _resid(m.blocks(model)[layer].output, residual).cpu()           # [tokens, d]
         blocks = m.blocks(model)
-        return torch.stack([_resid(blocks[i].output, residual)
-                            for i in read]).cpu()                          # [n_layers, tokens, d]
+        # each layer leaves the GPU as it is read: stacking them there first would hold every
+        # listed layer's rows on the device at once
+        return torch.stack([_resid(blocks[i].output, residual).cpu()
+                            for i in read])                                # [n_layers, tokens, d]
 
     return be.run(model, units, build, keep_dtype=not check or read is not None)

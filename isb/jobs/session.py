@@ -108,8 +108,10 @@ def spec_taps(spec):
 
 def spec_static_points(spec):
     """interp-engine's static read taps for a spec (torch-free): `resid_post` at the layers its
-    cells read in timed and check calls, the last layer always (check calls decode it), or "auto"
-    (every layer) when a spec reads every layer or its methodology is not listed here. Read taps
+    cells read in timed and check calls, plus the last layer for a methodology that writes (its
+    check calls decode the last layer's residual into logits), or "auto" (every layer) when a spec
+    reads every layer or its methodology is not listed here. A read-only methodology's check call
+    reads the same layers its timed call does, so it taps no layer beyond them. Read taps
     are per-token buffers sized to the batch, so a set narrower than "auto" keeps
     `max_num_batched_tokens`; `nnsight-vllm/*/opt/taps` derives its sites the same way
     (`spec_taps`)."""
@@ -130,7 +132,8 @@ def spec_static_points(spec):
         read = []
     else:
         return "auto"
-    layers = sorted({i % n for i in read} | {n - 1})
+    writes = spec.methodology in ("steering", "gen_steering", "activation_patching", "ablation")
+    layers = sorted({i % n for i in read} | ({n - 1} if writes else set()))
     return "auto" if len(layers) == n else [f"resid_post.{i}" for i in layers]
 
 

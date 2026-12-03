@@ -486,6 +486,13 @@ def test_the_job_environment_carries_the_placement_and_the_lock(tmp_path, monkey
     env = local.environment("vllm-plain/default", tmp_path / "j", tmp_path / "o", "0")
     assert env["ISB_CPUSET_CPUS"] == "" and (tmp_path / "locks" / "timed.lock").is_file()
     assert env["ISB_TIMED_LOCK_PATH"] == "/run/isb-timed.lock"
+    monkeypatch.setenv("ISB_TIMED_LOCK", str(tmp_path))            # a directory cannot be locked
+    with pytest.raises(IsADirectoryError):
+        local.environment("vllm-plain/default", tmp_path / "j", tmp_path / "o", "0")
+    monkeypatch.delenv("ISB_TIMED_LOCK")
+    monkeypatch.setenv("ISB_TIMED_LOCK_PATH", "/stale")            # no lock: the mount path goes too
+    env = local.environment("vllm-plain/default", tmp_path / "j", tmp_path / "o", "0")
+    assert "ISB_TIMED_LOCK_PATH" not in env
 
 
 def test_timed_lock_is_exclusive_released_on_error_and_absent_when_unset(tmp_path, monkeypatch):
@@ -518,6 +525,60 @@ def test_timed_lock_is_exclusive_released_on_error_and_absent_when_unset(tmp_pat
             assert not free()
             raise RuntimeError("a timed call failed")
     assert free()                                                   # released by the failure
-    monkeypatch.setenv("RANK", "1")
-    with timed_lock():
-        assert free()                                               # only rank 0 holds it
+
+
+def _rank_blocks(rank, path, port, barrier, events):
+    """One torchrun rank: two timed blocks under the lock, reporting when it was inside each."""
+    import os
+    import tempfile
+    import time
+
+    from isb.jobs import worker
+
+    tempfile.tempdir = str(path.parent)                 # the gate file stays in the test's directory
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", MASTER_PORT=str(port),
+                      ISB_TIMED_LOCK=str(path))
+    worker.sync_ranks = barrier.wait                    # the rank barrier, as dist.barrier
+    for _ in range(2):
+        with worker.timed_lock():
+            entered = time.monotonic()
+            time.sleep(0.05 + 0.25 * rank)              # rank 1 finishes after rank 0
+            events.put((entered, time.monotonic()))
+
+
+def test_the_ranks_of_one_job_wait_for_the_timed_lock_and_hold_it_until_all_finish(tmp_path):
+    """Two ranks behind another job's lock: neither runs a timed block while the other job holds
+    the lock, both run every block, and the lock is free only when both ranks have left a block."""
+    import fcntl
+    import multiprocessing
+    import os
+    import time
+
+    path = tmp_path / "timed.lock"
+    path.touch()
+    fork = multiprocessing.get_context("fork")
+    barrier, events = fork.Barrier(2, timeout=30), fork.Queue()
+    held = []
+    with open(path) as other_job:
+        fcntl.flock(other_job, fcntl.LOCK_EX)
+        start = time.monotonic()
+        ranks = [fork.Process(target=_rank_blocks,
+                              args=(rank, path, 20000 + os.getpid() % 20000, barrier, events))
+                 for rank in (1, 0)]                    # rank 1 reaches the gate first
+        for rank in ranks:
+            rank.start()
+        time.sleep(0.5)
+        held.append((start, time.monotonic()))
+        fcntl.flock(other_job, fcntl.LOCK_UN)
+        time.sleep(0.1)                                 # inside the ranks' first block
+        fcntl.flock(other_job, fcntl.LOCK_EX)           # granted once rank 0 lets go
+        start = time.monotonic()
+        time.sleep(0.1)
+        held.append((start, time.monotonic()))
+        fcntl.flock(other_job, fcntl.LOCK_UN)
+    for rank in ranks:
+        rank.join(60)
+    assert [rank.exitcode for rank in ranks] == [0, 0]              # no deadlock, no error
+    blocks = [events.get(timeout=5) for _ in range(4)]
+    for entered, left in blocks:
+        assert all(left <= start or entered >= end for start, end in held)

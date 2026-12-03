@@ -38,7 +38,6 @@ from isb.methodologies.kernel_slice_inspect import window_slice
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
 from isb.data import locate
-from isb.perf.load import record_engine_stats
 
 from .backend import clear_persistent_hooks
 
@@ -100,7 +99,6 @@ def _hooked(model, prompts, fns, layers, *, max_tokens=1, extra=None):
 
     sampling = params(fns[0]) if all(fn is fns[0] for fn in fns) else [params(fn) for fn in fns]
     outs = model.llm.generate(list(prompts), sampling, use_tqdm=False)
-    record_engine_stats(outs)
     return [out.hook_results["0"] for out in outs]
 
 
@@ -259,7 +257,6 @@ def _generated_tokens(model, prompts, extra=None, *, new_tokens=1, keep_persiste
 
     sampling = [params(args) for args in extra] if isinstance(extra, list) else params(extra)
     outs = model.llm.generate(list(prompts), sampling, use_tqdm=False)
-    record_engine_stats(outs)
     return torch.tensor([list(out.outputs[0].token_ids) for out in outs])
 
 
@@ -334,24 +331,28 @@ def steering(be, model, units, *, layer=8, layers=None, target=" Rome", alpha=6.
 
 @cell("gen_steering", family="llama", backend="vllm_lens")
 def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
-                 scale_by="mean_norm", check=False):
+                 scale_by="mean_norm", layers=None, check=False):
     """The steering cell's steer at `layer` (`_steer_args`: each token's norm for "token_norm", the
     mean norm for "mean_norm") on every forward of a greedy `new_tokens`-step decode, or at
-    `alpha=0` the plain request. A timed call returns the generated tokens, `[new_tokens, B, 1]`; a
+    `alpha=0` the plain request. `layers` replaces `layer`: every listed layer is steered,
+    `alpha / len(layers)` each. A timed call returns the generated tokens, `[new_tokens, B, 1]`; a
     check call carries the same steer and reads each step's next-token logits at the last layer,
     `[new_tokens, B, vocab]`."""
-    layer = layer % model.n_layers
     last = model.n_layers - 1
+    steered = [i % model.n_layers for i in (layers if layers is not None else [layer])]
     if scale_by not in ("mean_norm", "token_norm"):
         raise ValueError(f"unknown decode-steering scale {scale_by!r} (expected 'mean_norm' or "
                          f"'token_norm', as the shared gen_steering cells)")
+    if alpha != 0 and layers is not None and last in steered:
+        raise ValueError(f"steer layers {steered} include the read-out layer; pick layers < {last}")
     scale = scale_by
-    steer = _steer_args(be, model, units, [layer], target, alpha, scale) if alpha != 0 else None
+    steer = _steer_args(be, model, units, steered, target, alpha, scale) if alpha != 0 else None
     if not check:
         return _generated_tokens(model, units, steer, new_tokens=new_tokens).t().unsqueeze(-1)
     if steer is not None and "apply_hooks" in steer:      # the mean-norm Hook, on `last` too
         (hook,) = steer["apply_hooks"]
-        saved = _hooked(model, units, [hook.fn] * len(units), [layer, last], max_tokens=new_tokens)
+        saved = _hooked(model, units, [hook.fn] * len(units), [*steered, last],
+                        max_tokens=new_tokens)
     else:
         saved = _hooked(model, units, [_read_last(last)] * len(units), [last],
                         max_tokens=new_tokens, extra=steer)
@@ -752,7 +753,6 @@ def _captured(model, prompts, layers, max_tokens, export):
     extra = {"output_residual_stream": sorted(set(layers))} if export else None
     params = SamplingParams(max_tokens=max_tokens, min_tokens=max_tokens, **_GREEDY, extra_args=extra)
     outs = model.llm.generate(list(prompts), params, use_tqdm=False)
-    record_engine_stats(outs)
     return outs
 
 
@@ -778,20 +778,28 @@ def activation_harvest(be, model, units, *, layer=None, layers=None, export=True
 
 
 @cell("gen_capture", family="llama", backend="vllm_lens")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False):
+def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export=True,
+                check=False):
     """The same capture over a greedy decode: it appends every decode step's row and is trimmed to
     n_prompt + n_gen - 1 positions (`_finalize_offline_outputs`). The rows from the last prompt
     token on are the newest position of each step, the rows the nnsight cell reads; a check call
-    also checks each request has `new_tokens` of them."""
-    outs = _captured(model, units, [layer % model.n_layers], new_tokens, export)
+    also checks each request has `new_tokens` of them. `layers` replaces `layer`: one call
+    captures every listed layer, `[new_tokens, len(layers), B, d]`."""
+    read = [i % model.n_layers for i in (layers if layers is not None else [layer])]
+    hooked = sorted(set(read))
+    outs = _captured(model, units, read, new_tokens, export)
     rows = []
     for out in outs:
-        steps = (out.activations["residual_stream"][0][len(out.prompt_token_ids) - 1:] if export
-                 else torch.tensor(out.outputs[0].token_ids)[:, None])
+        if export:                                  # [n_hooked, positions, d] -> [steps, K, d]
+            stream = out.activations["residual_stream"][:, len(out.prompt_token_ids) - 1:]
+            steps = _in_order(stream, hooked, read).transpose(0, 1)
+        else:
+            steps = torch.tensor(out.outputs[0].token_ids)[:, None]
         if check and len(steps) != new_tokens:     # an early EOS shortens the decode
             raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}")
         rows.append(steps)
-    return torch.stack(rows, dim=1)                              # [new_tokens, B, d] or [.., B, 1]
+    out = torch.stack(rows, dim=-2)                 # [new_tokens, K, B, d] or [new_tokens, B, 1]
+    return out[:, 0] if export and layers is None else out     # one layer: [new_tokens, B, d]
 
 
 @cell("das", family="*", backend="vllm_lens")

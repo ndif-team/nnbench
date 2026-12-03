@@ -5,7 +5,7 @@ step is the online monitor's own form and, on vLLM, what keeps the read intact (
 engine's live buffer). `export=False` is the baseline: the same decode with no per-step work,
 returning the tokens it produced. `bound` selects the iteration form. A timed call returns the rows in the engine's
 dtype, a check call in fp32. `layers` replaces `layer`: the newest row after each listed layer,
-`[new_tokens, B, len(layers), d]`."""
+`[new_tokens, len(layers), B, d]`, so the units stay along dim -2 as in every stacked output."""
 from __future__ import annotations
 
 import torch
@@ -22,10 +22,10 @@ timed_check_of("gen_capture")(generated_tensors_match)
 
 def _newest(be, blocks, residual, layer, layers):
     """The stream's newest row after `layer` on the host, `[B, d]`, or after each of `layers` in
-    forward order, `[B, len(layers), d]`. Runs inside the trace, once per step."""
+    forward order, `[len(layers), B, d]`. Runs inside the trace, once per step."""
     if layers is None:
         return be.last(_resid(blocks[layer].output, residual)).cpu()
-    return torch.stack([be.last(_resid(blocks[i].output, residual)).cpu() for i in layers], dim=-2)
+    return torch.stack([be.last(_resid(blocks[i].output, residual)).cpu() for i in layers], dim=0)
 
 
 @cell("gen_capture", family="*", backend="hf", realizations=[{"bound": "unbounded"}])

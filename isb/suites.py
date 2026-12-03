@@ -85,6 +85,12 @@ _MONITOR = "conditional_gen_monitor"
 # Open-loop arrival rates up to plain vLLM 0.33.0's measured ceiling on Llama-3.1-70B over four
 # GPUs with the UltraChat prompts: 56.3 req/s for a 64-token generation and 91.1 req/s for a
 # prefill-only read.
+# EQ2's nnsight engines, every one eager: the trace cells and the installed-edit (`opt`) cells with
+# their operators attached (`model.attach`, the recommended form) or written inline, each with and
+# without site-level coalescing. The first is the reference.
+_EQ2_PAPER = ("nnsight-vllm/paper", "nnsight-vllm/paper/no-coalesce",
+              "nnsight-vllm/paper/opt", "nnsight-vllm/paper/opt/no-coalesce",
+              "nnsight-vllm/paper/opt/inline", "nnsight-vllm/paper/opt/inline/no-coalesce")
 _GEN_RATES = (6, 15, 30, 45, 56)
 _READ_RATES = (10, 25, 45, 70, 90)
 
@@ -356,13 +362,15 @@ SUITES = {s.name: s for s in (
                    Entry(("logit_lens",), ("llama3.1-70b",), regimes=("open",), data=_CHAT,
                          loads=(Open(256, _READ_RATES, passes=2),), labels=(_W3_LENS,))),
           backends=("vllm-lens/1-3-0/opt/async/tp4", "interp-engine-vllm/1-14-3/static/sites/tp4",
-                    "vllm-plain/0-30-0/tp4", "vllm-plain/0-28-0/tp4", "vllm-plain/0-33-0/tp4",
+                    "vllm-plain/0-30-0/tp4", "vllm-plain/0-30-0/eager/tp4",
+                    "vllm-plain/0-28-0/tp4", "vllm-plain/0-33-0/tp4",
                     "vllm-plain/0-33-0/eager/tp4",
                     "nnsight-vllm/paper/async/opt/taps/tp4", "nnsight-vllm/paper/async/tp4"),
           reference=None, timeout=14400),
     # EQ2 site-level coalescing on Llama-3.1-8B (Fig. 7), nnsight's paper engines with and without
     # it (NNSIGHT_VLLM_COALESCE=0) against plain vLLM 0.33.0, every engine eager so no CUDA graph
-    # enters the comparison: (a) the logit lens and (b) the harvest of four adjacent mid layers in
+    # enters the comparison (_EQ2_PAPER: the trace cells, and the installed-edit cells with their
+    # operators attached and written inline): (a) the logit lens and (b) the harvest of four adjacent mid layers in
     # prefill, (c) the monitor's per-step readout with no request flagged and (d) the monitor with
     # half flagged in decode, over _SWEEP. Scored for equivalence against the coalescing trace
     # engine: coalescing must not change what a request reads.
@@ -373,9 +381,8 @@ SUITES = {s.name: s for s in (
                          loads=(_SWEEP,), data=_CORPUS, labels=(_W2_HARVEST_MID,)),
                    Entry((_MONITOR,), ("llama3.1-8b",), regimes=("offline",), loads=(_SWEEP,),
                          data=_CHAT, new_tokens=64, labels=(_W5_READOUT, _W5_MONITOR))),
-          backends=("nnsight-vllm/paper", "vllm-plain/0-33-0/eager",
-                    "nnsight-vllm/paper/no-coalesce"),
-          reference="nnsight-vllm/paper", comparison="equivalence", timeout=7200),
+          backends=("nnsight-vllm/paper", "vllm-plain/0-33-0/eager", *_EQ2_PAPER[1:]),
+          reference="nnsight-vllm/paper", comparison="equivalence", timeout=14400),
     # EQ2 against the number of layers an intervention touches, K of 1, 4, 16 and every layer at
     # B=256: the lens and the harvest in prefill, the steer and the residual read at every step of
     # a 64-token decode. Each row is its own case, so an engine built from a case's locations
@@ -388,9 +395,8 @@ SUITES = {s.name: s for s in (
                          loads=(_B256,), data=_CORPUS, split_rows=True,
                          labels=tuple(f"{where} residual stream, all valid tokens" for where in (
                              "first layer", "first 4 layers", "first 16 layers", "every layer")))),
-          backends=("nnsight-vllm/paper", "nnsight-vllm/paper/no-coalesce",
-                    "vllm-plain/0-33-0/eager", "nnsight-vllm/paper/opt",
-                    "interp-engine-vllm/1-14-3/static/sites", "nnsight-hf/0-8-1"),
+          backends=("nnsight-vllm/paper", "interp-engine-vllm/1-14-3", "vllm-plain/0-28-0/eager",
+                    "vllm-plain/0-33-0/eager", "nnsight-hf/0-8-1", *_EQ2_PAPER[1:]),
           reference="nnsight-vllm/paper", comparison="equivalence", timeout=14400),
     # EQ2's operator check at one point (B=256, one layer) on UltraChat: the linear probe, the
     # 16,384-feature SAE encoder and the one-layer logit lens (rows="token"), and the EMA and
@@ -426,6 +432,7 @@ SUITES = {s.name: s for s in (
                          labels=("top-1 routed expert activation, last token",))),
           backends=("nnsight-vllm/paper/ep2",
                     *(f"vllm-plain/0-33-0/ep{n}" for n in (2, 4, 8)),
+                    *(f"vllm-plain/0-33-0/eager/ep{n}" for n in (2, 4, 8)),
                     *(f"nnsight-vllm/paper/ep{n}" for n in (4, 8))),
           reference="nnsight-vllm/paper/ep2", comparison="equivalence", timeout=7200),
     # EQ3 pipeline parallelism on Llama-3.1-70B (Fig. 8, PP=2 x TP=4 and PP=4 x TP=2): stage-local
@@ -441,7 +448,8 @@ SUITES = {s.name: s for s in (
                                  "logit-lens condition at 1/8 depth, steer at 0.175 depth, "
                                  "half flagged"))),
           backends=("vllm-lens/1-3-0/opt/pp2-tp4", "vllm-lens/1-3-0/opt/pp4-tp2",
-                    "vllm-plain/0-30-0/pp2-tp4", "vllm-plain/0-30-0/pp4-tp2",
+                    "vllm-plain/0-30-0/pp2-tp4", "vllm-plain/0-30-0/eager/pp2-tp4",
+                    "vllm-plain/0-30-0/pp4-tp2", "vllm-plain/0-30-0/eager/pp4-tp2",
                     "vllm-plain/0-33-0/pp2-tp4", "vllm-plain/0-33-0/eager/pp2-tp4",
                     "vllm-plain/0-33-0/pp4-tp2", "vllm-plain/0-33-0/eager/pp4-tp2",
                     "nnsight-vllm/paper/opt/taps/pp2-tp4", "nnsight-vllm/paper/opt/taps/pp4-tp2"),

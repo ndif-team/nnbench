@@ -15,7 +15,7 @@ from importlib import metadata
 
 from isb.backends.base import Backend, SerialTokenizer, prompts_of
 from isb.jobs.worker import merge_requirements, options
-from isb.perf.load import TokenClock, record_engine_stats
+from isb.perf.load import clocked_stream, record_blocking_engine
 from isb.runs import EngineConfig, RunConfig
 
 
@@ -80,7 +80,11 @@ class VLLMLensBackend(Backend):
         from transformers import AutoConfig
         from vllm import LLM
 
-        llm = LLM(model=repo, enforce_eager=True, **self.engine_options)
+        # Request stats on (`vllm.LLM` turns them off unless told): the finished outputs then carry
+        # the engine's own token times, reported from every `generate` call on this engine.
+        llm = LLM(model=repo, enforce_eager=True,
+                  **{"disable_log_stats": False, **self.engine_options})
+        record_blocking_engine(llm)
         if prefetched(self.engine_options):
             # ctx.get_parameter all-gathers a vocab-sharded lm_head on every call unless it was
             # prefetched (_helpers/types.py, HookContext.get_parameter); the logit-lens and
@@ -97,10 +101,10 @@ class VLLMLensBackend(Backend):
         from vllm import SamplingParams
 
         clear_persistent_hooks(model)
-        record_engine_stats(model.llm.generate(
+        model.llm.generate(
             prompts_of(units),
             SamplingParams(max_tokens=new_tokens, min_tokens=new_tokens, temperature=0.0, top_p=1.0),
-            use_tqdm=False))
+            use_tqdm=False)
 
     def between_calls(self, model) -> None:
         super().between_calls(model)
@@ -123,6 +127,22 @@ class VLLMLensBackend(Backend):
 
 class VLLMLensOptBackend(VLLMLensBackend):
     name = "vllm_lens_opt"
+
+
+_inner_stream = None        # the clocked stream this process installed under the plugin
+
+
+def clock_inner_stream() -> None:
+    """Report token times from vLLM's own `AsyncLLM.generate`, the stream vLLM-Lens's patch reads
+    (`_activations_plugin.py`: `_original_generate`, called inside `_patched_generate`). The patch
+    collects captures and hook results over RPC before it yields the finished output, so a clock
+    on the patched stream would count that collection in the last token's time; the other systems'
+    engines are clocked on the same unpatched stream. Installed once per process."""
+    global _inner_stream
+    from vllm_lens import _activations_plugin as plugin
+
+    if plugin._original_generate is not _inner_stream:
+        _inner_stream = plugin._original_generate = clocked_stream(plugin._original_generate)
 
 
 class AsyncRequests:
@@ -166,13 +186,9 @@ class AsyncRequests:
             params = [params.clone() for _ in prompts]
 
         async def one(prompt, request_params):
-            # a generation's token times, from the outputs the engine streams (cumulative ids)
-            clock = TokenClock() if (request_params.max_tokens or 0) > 1 else None
+            # token times are clocked on the stream underneath the plugin (`clock_inner_stream`)
             async for out in self.engine.generate(prompt, request_params, uuid.uuid4().hex):
-                if clock is not None:
-                    clock.seen(len(out.outputs[0].token_ids))
-            if clock is not None:
-                clock.finish()
+                pass
             return out
 
         return self._gather([one(prompt, p) for prompt, p in zip(prompts, params)])
@@ -208,6 +224,7 @@ class _AsyncLLMEngine:
         engine = AsyncLLM.from_engine_args(
             AsyncEngineArgs(model=repo, enforce_eager=True, **self.engine_options),
             usage_context=UsageContext.LLM_CLASS)
+        clock_inner_stream()
         if prefetched(self.engine_options):
             # The RPC `LLM.prefetch_params` sends (`_activations_plugin.py`,
             # `_llm_prefetch_params`); AsyncLLM has no such method.

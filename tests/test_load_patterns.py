@@ -731,3 +731,112 @@ def test_the_timed_lock_covers_a_regimes_timed_calls_and_not_its_check_calls(tmp
     assert not held and backend.calls[0] is True and backend.calls[-1] is False
     timed = backend.calls.index(False)              # every timed call first, under the lock
     assert timed > 0 and not any(backend.calls[timed:])
+
+
+def test_each_engine_reports_a_request_once_at_its_own_token_stream(monkeypatch):
+    """A serving engine's stream and a blocking engine's `generate` each report a generating
+    request once; a one-token request reports nothing; work around the stream is outside."""
+    import asyncio
+    import importlib
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from isb.backends.hf import StepClock
+    from isb.perf import load
+
+    def output(count):
+        return SimpleNamespace(outputs=[SimpleNamespace(token_ids=list(range(count)))])
+
+    class Engine:
+        async def generate(self, prompt, sampling_params, request_id):
+            await asyncio.sleep(0.02)                       # prefill
+            for count in range(1, sampling_params.max_tokens + 1):
+                yield output(count)
+                await asyncio.sleep(0.002)
+
+    async def request(generate, max_tokens, *, positional):
+        params = SimpleNamespace(max_tokens=max_tokens)
+        stream = generate("p", params, "r") if positional else generate(
+            prompt="p", sampling_params=params, request_id="r")
+        last = [o async for o in stream][-1]
+        await asyncio.sleep(0.05)                           # collection after the final output
+        return len(last.outputs[0].token_ids)
+
+    engine = Engine()
+    engine.generate = load.clocked_stream(engine.generate)
+    load._TOKEN_TIMES.drain()
+    assert asyncio.run(request(engine.generate, 4, positional=True)) == 4
+    assert asyncio.run(request(engine.generate, 3, positional=False)) == 3
+    assert asyncio.run(request(engine.generate, 1, positional=True)) == 1     # prefill only
+    ttft, tpot = load._TOKEN_TIMES.drain()
+    assert len(ttft) == len(tpot) == 2 and all(t >= 20.0 for t in ttft)
+    assert all(1.0 <= t < 25.0 for t in tpot)               # the 50 ms after the stream is outside
+
+    # vLLM-Lens: the clock goes on the stream its patch reads, installed once per process
+    plugin = ModuleType("vllm_lens._activations_plugin")
+    plugin._original_generate = Engine.generate             # the unpatched AsyncLLM.generate
+    package = ModuleType("vllm_lens")
+    package._activations_plugin = plugin
+    monkeypatch.setitem(sys.modules, "vllm_lens", package)
+    monkeypatch.setitem(sys.modules, "vllm_lens._activations_plugin", plugin)
+    backend = importlib.import_module("backends.vllm-lens.backend")
+    monkeypatch.setattr(backend, "_inner_stream", None)
+    backend.clock_inner_stream()
+    installed = plugin._original_generate
+    backend.clock_inner_stream()
+    assert plugin._original_generate is installed and installed is not Engine.generate
+    assert asyncio.run(request(lambda *a, **k: installed(Engine(), *a, **k), 4,
+                               positional=True)) == 4
+    assert [len(times) for times in load._TOKEN_TIMES.drain()] == [1, 1]
+
+    # a blocking engine: vLLM's own stats, once per call however the call is reached
+    stats = SimpleNamespace(first_token_latency=0.05, first_token_ts=1.0, last_token_ts=1.3,
+                            num_generation_tokens=4)
+    llm = SimpleNamespace(generate=lambda prompts: [SimpleNamespace(metrics=stats)
+                                                    for _ in prompts])
+    load.record_blocking_engine(llm)
+    assert len(llm.generate(["a", "b"])) == 2
+    ttft, tpot = load._TOKEN_TIMES.drain()
+    assert ttft == pytest.approx([50.0, 50.0]) and tpot == pytest.approx([100.0, 100.0])
+
+    # transformers: the clock starts when `generate` hands over the prompt
+    clock = StepClock(1)
+    time.sleep(0.03)                                        # tokenization, compiling the trace
+    for _ in range(3):
+        clock.put(None)
+    clock.end()
+    (ttft,), _ = load._TOKEN_TIMES.drain()
+    assert ttft < 20.0
+
+
+def test_stratified_reaches_the_longest_units_when_the_count_does_not_divide():
+    from isb.sweep.spec import stratified
+
+    units = ["x" * length for length in range(1, 11)]
+    assert stratified(units, 4) == [units[1], units[3], units[6], units[8]]     # bin middles
+    assert stratified(units, 3) == [units[1], units[5], units[8]]
+
+
+def test_an_offline_batch_of_one_reuses_the_per_unit_reference_calls(tmp_path, monkeypatch):
+    """The per-unit reference stack holds the check calls of a B=1 offline regime, so the regime
+    makes none of its own."""
+    from isb.runfile import load_run
+
+    original, calls = execute_mod._checked, []
+
+    def checked(regime, *args, **kwargs):
+        calls.append(regime.batch_size)
+        return original(regime, *args, **kwargs)
+    monkeypatch.setattr(execute_mod, "_checked", checked)
+
+    units = [f"p{i}" for i in range(4)]
+    spec = CellConfig(
+        name="load", methodology="m", family="f", repo="r",
+        protocol_absence_reason="Synthetic load-pattern fixture",
+        regimes=[ExecutionRegime("offline", units, batch_size=1, score_units=4),
+                 ExecutionRegime("offline", units, batch_size=4, score_units=4)],
+        tasks=[({}, "t")], baseline=BaselineSpec(params={}), effect=None, warmup=0, n_trials=1)
+    _execute(tmp_path, "ref", "transformers", _Backend(), spec=spec)
+    out, _ = load_run(str(tmp_path), "ref")
+    assert calls == [4]                                     # only the B=4 regime checks itself
+    assert torch.equal(out[("offline/b1", "t")], out[("offline_perprompt", "t")])

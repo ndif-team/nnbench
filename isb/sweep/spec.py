@@ -186,15 +186,17 @@ def reference_key(name: str, row: str, comparison: str = "correctness", sampled:
 
 def stratified(units: list, count: int) -> list:
     """`count` of `units` with the length spread of the whole list: the units are ordered by
-    character length (ties by position) and every `len(units) // count`-th one is taken, starting
-    half a stride in, then returned in their original order. A pair unit's length is its first
-    prompt's. The same list and count always give the same units."""
+    character length (ties by position) and the one at the middle of each of `count` equal
+    quantile bins is taken (position `(k + 0.5) * len(units) / count`, so the sample reaches the
+    longest bin when the count does not divide the list), then returned in their original order.
+    A pair unit's length is its first prompt's. The same list and count always give the same
+    units."""
     if not 0 < count <= len(units):
         raise ValueError(f"cannot sample {count} of {len(units)} units")
     order = sorted(range(len(units)),
                    key=lambda i: (len(units[i][0] if isinstance(units[i], tuple) else units[i]), i))
-    stride = len(units) // count
-    return [units[i] for i in sorted(order[stride // 2::stride][:count])]
+    picked = [order[int((k + 0.5) * len(units) / count)] for k in range(count)]
+    return [units[i] for i in sorted(picked)]
 
 
 @dataclass
@@ -358,8 +360,10 @@ class Depth:
 @dataclass(frozen=True)
 class FirstLayers:
     """The first layers of the model, `list(range(k))`. `k` is `count` when given, else
-    `round(fraction * n_layers)`, at least one layer. `below_final` caps `k` at `n_layers - 1`,
-    for a write that must leave the final (readout) layer unedited."""
+    `round(fraction * n_layers)`, at least one layer. `below_final` limits the layers to the first
+    `n_layers - 1`, for a write that must leave the final (readout) layer unedited: a fraction is
+    capped at that limit, and a `count` above it is `NotApplicable`, since a row named for its
+    layer count must run that many."""
     fraction: float | None = None
     count: int | None = None
     below_final: bool = False
@@ -373,12 +377,13 @@ class FirstLayers:
             raise ValueError("layer count must be positive")
 
     def resolve(self, n_layers: int) -> list:
-        k = self.count if self.count is not None else max(1, int(round(self.fraction * n_layers)))
-        if self.below_final:
-            k = min(k, n_layers - 1)
-        if k > n_layers:
-            raise NotApplicable(f"{k} layers requested of a {n_layers}-layer model")
-        return list(range(k))
+        limit = n_layers - 1 if self.below_final else n_layers
+        if self.count is not None:
+            if self.count > limit:
+                raise NotApplicable(f"{self.count} layers requested of the first {limit} of a "
+                                    f"{n_layers}-layer model")
+            return list(range(self.count))
+        return list(range(min(max(1, int(round(self.fraction * n_layers))), limit)))
 
 
 @dataclass(frozen=True)

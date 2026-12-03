@@ -63,6 +63,32 @@ def test_each_point_runs_in_its_own_container_on_one_gpu(tmp_path):
     assert f"{ROOT}:/workspace:ro" in argv and f"{tmp_path.resolve()}:/output" in argv
     tail = argv[argv.index("isb-nnsight-vllm-paper:local"):]
     assert tail[1:3] == ["scripts/somna_eq5.py", "point"]
+    # what the Compose services give a job: the GPU's CPUs, a named user, the compile threads
+    pinned = eq5.docker_argv("i:local", "3", tmp_path, "{}", "p.json", cpuset="24-35,120-131")
+    assert pinned[pinned.index("--cpuset-cpus") + 1] == "24-35,120-131"
+    assert "USER=isb" in pinned and "TORCHINDUCTOR_COMPILE_THREADS=8" in pinned
+    assert "--cpuset-cpus" not in eq5.docker_argv("i:local", "3", tmp_path, "{}", "p.json",
+                                                  cpuset="")     # unknown topology: unconfined
+
+
+def test_every_eq5_engine_shares_one_scheduler_budget_and_the_record_names_the_lens_image():
+    assert (eq5._COMMON["max_num_batched_tokens"], eq5._COMMON["max_num_seqs"]) == (16384, 256)
+    lens = {"spec": {"engine": "vllm-lens"}}
+    assert eq5.sweep_record("paper:t", "lens:t", [lens], []) == {
+        "image": "paper:t", "vllm_lens_image": "lens:t", "points": [lens], "failed": []}
+    plain = {"spec": {"engine": "vllm"}}
+    assert "vllm_lens_image" not in eq5.sweep_record("paper:t", "lens:t", [plain], [])
+    assert "image" not in eq5.sweep_record("paper:t", "lens:t", [lens], [], local=True)
+
+
+def test_the_prefix_parts_adhoc_trace_runs_without_the_installed_edit():
+    import ast
+    import inspect
+
+    traces = [node for node in ast.walk(ast.parse(inspect.getsource(eq5.run_prefix)))
+              if isinstance(node, ast.Call) and ast.unparse(node.func) == "model.trace"]
+    assert traces and all(any(k.arg == "edits" and ast.unparse(k.value) == "[]"
+                              for k in call.keywords) for call in traces)
 
 
 def test_runner_orders_baselines_first_and_reruns_the_reference_for_the_paper_phase():
@@ -193,18 +219,29 @@ def test_preemption_check_sizes_the_kv_cache_to_force_a_preemption_and_compares_
     def seen(tokens, state, preemptions, latency_ms):
         return {"tokens": tokens, "rows": state, "preemptions": preemptions, "latency_ms": latency_ms}
     reference = seen([1, 2, 3], rows, 0, 100.0)
-    good = preemption.verdict(reference, seen([1, 2, 3], rows + 0.5, 2, 340.0), 0.05)
+    good = preemption.verdict(reference, seen([1, 2, 3], rows + 0.5, 2, 340.0), 0.05, steps=64)
     assert good["passed"] and good["contended_preemptions"] == 2 and not good["state_exact"]
     assert good["recovery_overhead_ms"] == pytest.approx(240.0)
     assert good["state_max_relative_diff"] == pytest.approx(0.5 / 255.0)
     # no preemption happened, a token moved, a step's row is missing, or the state drifted
-    assert not preemption.verdict(reference, seen([1, 2, 3], rows, 0, 120.0), 0.05)["passed"]
-    assert not preemption.verdict(reference, seen([1, 2, 4], rows, 1, 120.0), 0.05)["passed"]
-    short = preemption.verdict(reference, seen([1, 2, 3], rows[:-1], 1, 120.0), 0.05)
+    assert not preemption.verdict(reference, seen([1, 2, 3], rows, 0, 120.0), 0.05, steps=64)["passed"]
+    assert not preemption.verdict(reference, seen([1, 2, 4], rows, 1, 120.0), 0.05, steps=64)["passed"]
+    short = preemption.verdict(reference, seen([1, 2, 3], rows[:-1], 1, 120.0), 0.05, steps=64)
     assert not short["passed"] and short["steps_saved"] == [64, 63]
-    assert not preemption.verdict(reference, seen([1, 2, 3], rows * 2, 1, 120.0), 0.05)["passed"]
+    assert not preemption.verdict(reference, seen([1, 2, 3], rows * 2, 1, 120.0), 0.05, steps=64)["passed"]
     assert not preemption.verdict(seen([1, 2, 3], rows, 1, 100.0),
-                                  seen([1, 2, 3], rows, 1, 120.0), 0.05)["passed"]
+                                  seen([1, 2, 3], rows, 1, 120.0), 0.05, steps=64)["passed"]
+
+    # both requests saved the same wrong number of rows, or a row is not finite
+    assert not preemption.verdict(seen([1, 2, 3], rows[:-1], 0, 100.0),
+                                  seen([1, 2, 3], rows[:-1], 1, 120.0), 0.05, steps=64)["passed"]
+    nan = rows.clone()
+    nan[5, 1] = float("nan")
+    assert not preemption.verdict(reference, seen([1, 2, 3], nan, 1, 120.0), 0.05, steps=64)["passed"]
+    # the check runs on the eager engine and on the tapped one
+    assert preemption.ENGINES == {"eager": False, "taps": True}
+    assert spec["taps"] is False and preemption.plan("llama3.1-8b", taps=True)["taps"] is True
+    assert preemption.main(["run", "--dry-run", "--out", str(tmp_path)]) == 0
 
     argv = preemption.docker_argv("isb-nnsight-vllm-paper:local", "2", tmp_path, "{}", "p.json")
     tail = argv[argv.index("isb-nnsight-vllm-paper:local"):]

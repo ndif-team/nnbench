@@ -1704,7 +1704,12 @@ uncropped WikiText paragraphs, and sweep B = 1 (a 16-unit stratified sample), 16
 harvest row is four adjacent mid layers (`MidContiguousLayers`), and the `*_layers` workloads
 (`logit_lens_layers`, `activation_harvest_layers`, `gen_steering_layers`, `gen_readout_layers`)
 carry the K = 1, 4, 16 and every-layer rows of `somna-eq2-k-sweep` (the decode cells take
-`layers`: a write gives each listed layer `alpha / K`, a read returns `[new_tokens, B, K, d]`).
+`layers`: a write gives each listed layer `alpha / K`, a read returns `[new_tokens, K, B, d]`, units along dim -2).
+The `gen_steering_layers` rows steer at alpha 1 (alpha 6 over 16 or more layers drives the
+norm-scaled bf16 stream nonfinite), and a K above the layers a model has below its final layer is
+not applicable instead of repeating the every-layer row. The EQ2 suites run eager engines only:
+the coalescing and K sweeps compare `nnsight-vllm/paper` and its eager opt configs with the eager
+plain floors.
 Rebinding a case's data (`spec_with_data`) also moves a `calibrate_on` threshold set to the new
 source, so the monitor's "half flagged" is half of the prompts the suite serves. Its EQ5
 measurements (decode
@@ -1816,20 +1821,33 @@ second, sync engine is gone).
 
 **Capped offline regimes (2026-12-03).** `Offline(units, batch_sizes, max_calls=N)` holds a regime
 to N calls: a batch size that would need more runs the length-stratified sample of `B * N` units
-(`stratified`: every stride-th unit of the pool sorted by character length, in source order) and
+(`stratified`: the unit at the middle of each of `B * N` equal quantile bins of the pool sorted by
+character length, in source order) and
 records the pool size as `sampled_from`. A sampled regime serves different units from its
-siblings, so it keeps its own per-unit reference (`offline_perprompt/b<B>`). An uncapped regime's
-record and experiment id are unchanged.
+siblings, so it keeps its own per-unit reference (`offline_perprompt/b<B>`). A B = 1 offline
+regime's check output is that per-unit reference, with no second set of check calls. An uncapped
+regime's record and experiment id are unchanged.
 
 **Token times (2026-12-03).** A generating request reports its time to first token and its mean
 time per later token to a process-wide collector (`isb/perf/load.py`), which each runner drains
 before a pass and keeps for timed passes; `LoadResult.summary()` gains `ttft_*` and `tpot_*` keys
-when a request reported. The time is taken where tokens arrive: the request's stream on the async
-engines, a timestamp-only streamer on HF `generate`, interp-engine's decode steps. A blocking
-`LLM.generate` call reports vLLM's own `RequestOutput.metrics`, present only when the engine keeps
-stats; a blocking nnsight trace exposes neither, so those rows carry no token times. The first
-token counts from the moment the request is handed to the engine, so open-loop queueing before
-that is in `request_ms` only.
+when a request reported. Every serving engine is clocked at one boundary, vLLM's own
+`AsyncLLM.generate` stream (`clocked_stream`): nnsight's async engine and interp-engine wrap the
+engine's `generate`, and vLLM-Lens wraps the stream its patch reads (`_original_generate`), so
+the capture and hook-result collection its patch runs before yielding the final output is in
+`request_ms` and outside the token times. Every blocking engine (`vllm.LLM`, under nnsight's sync
+mode and vLLM-Lens's offline mode) is built with stats on and its `generate` wrapped once
+(`record_blocking_engine`), so a plain call, a cell's call and the call an nnsight trace or
+installed edit makes underneath each report vLLM's own `RequestOutput.metrics` once. HF `generate`
+uses a timestamp-only streamer whose clock starts when `generate` hands over the prompt. A
+one-token request reports nothing. The first token counts from the moment the request is handed
+to the engine, so open-loop queueing before that is in `request_ms` only.
+
+**Timed-run lock under torchrun (2026-12-03).** With `ISB_TIMED_LOCK` set, rank 0 of a
+multi-rank job takes the host lock and publishes each timed block through a gate file named by
+the job's `MASTER_PORT`; the other ranks wait at the gate on the host CPU, so no rank runs timed
+work and no collective waits while another job holds the lock. A block ends with a rank barrier
+before rank 0 releases the lock. The launcher refuses a lock path that is a directory.
 
 ### 12.18 Latency breakdown and run audit (2026-10-26 to 2026-10-29)
 

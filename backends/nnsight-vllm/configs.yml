@@ -67,6 +67,10 @@ configs:
   paper/async/opt/taps: {image: paper, options: {<<: *paper, mode: async-opt, taps: auto}}
   # Site-level coalescing ablation configs (EQ2 Fig. 7): both attached modules and inline-op controls
   paper/no-coalesce: {image: paper, options: {<<: *paper, coalesce: false}}
+  # the same four cells on the eager engine (no taps), EQ2's fixed-eager comparison
+  paper/opt/no-coalesce: {image: paper, options: {<<: *paper, mode: opt, coalesce: false}}
+  paper/opt/inline: {image: paper, options: {<<: *paper, mode: opt, coalesce: true, attach: false}}
+  paper/opt/inline/no-coalesce: {image: paper, options: {<<: *paper, mode: opt, coalesce: false, attach: false}}
   paper/opt/taps/no-coalesce: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: false}}
   paper/opt/taps/inline: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: true, attach: false}}
   paper/opt/taps/inline/no-coalesce: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: false, attach: false}}
