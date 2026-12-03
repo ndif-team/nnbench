@@ -1,5 +1,6 @@
 """Workloads (design.md §12.16): one per methodology, plus one per further question a methodology
-answers (`steering_layers`, `activation_harvest_layers`: cost against the number of layers),
+answers (`steering_layers`, `activation_harvest_layers` and the other `*_layers`: cost against
+the number of layers),
 naming no model and no system. A module may hold several related methodologies' workloads
 (kernel_slice_inspect: the attention, recurrent-state and routed-expert slices).
 
@@ -13,13 +14,13 @@ from .attention_pattern import attention_pattern
 from .attribution_patching import attribution_patching
 from .conditional_gen_monitor import conditional_gen_monitor
 from .das import das
-from .gen_capture import gen_capture
+from .gen_capture import gen_capture, gen_readout_layers
 from .gen_patching import gen_patching
-from .gen_steering import gen_steering
+from .gen_steering import gen_steering, gen_steering_layers
 from .jacobian_collect import jacobian_collect
 from .jacobian_lens import jacobian_lens
 from .kernel_slice_inspect import attention_slice, moe_expert_slice, recurrent_state_slice
-from .logit_lens import logit_lens
+from .logit_lens import logit_lens, logit_lens_layers
 from .probe_readout import probe_readout
 from .residual_readout import residual_readout
 from .steering import steering, steering_layers
@@ -29,6 +30,7 @@ WORKLOADS = {w.name: w for w in (
     attention_pattern, attribution_patching, das, jacobian_collect, activation_harvest, gen_capture,
     residual_readout, steering_layers, activation_harvest_layers, conditional_gen_monitor,
     attention_slice, recurrent_state_slice, moe_expert_slice, probe_readout,
+    logit_lens_layers, gen_steering_layers, gen_readout_layers,
 )}
 
 

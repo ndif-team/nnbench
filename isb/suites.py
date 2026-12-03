@@ -49,7 +49,8 @@ _SMALL = ("logit_lens", "jacobian_lens", "steering", "gen_steering", "activation
           "gen_patching", "ablation", "attention_pattern", "attribution_patching", "das",
           "jacobian_collect", "activation_harvest", "gen_capture", "residual_readout",
           "steering_layers", "activation_harvest_layers", "conditional_gen_monitor",
-          "attention_slice", "probe_readout")
+          "attention_slice", "probe_readout", "logit_lens_layers", "gen_steering_layers",
+          "gen_readout_layers")
 _NNSIGHT = ("nnsight-hf/default", "nnsight-vllm/default")
 # Plain vLLM at each release a system under comparison runs (vllm-lens and vllm-hook 0.19.1,
 # TransformerLens 0.20.2, nnsight 0.8.1 0.27.1, interp-engine 0.28.0), compiled and eager.
@@ -65,17 +66,45 @@ def _dmi_with_floor(tp):
 
 # The rows the SOMNA figures plot (nnsight-paper docs/evaluation-plan.md, Figs. 6 to 8)
 _W1_STEER = "add toward ' Rome' at half depth, every step, scaled by each token's norm"
-_W2_HARVEST = "half depth residual stream, all valid tokens"
 _W2_GEN_CAPTURE = "half depth residual stream, every decode step"
 _W2_HARVEST_ALL = "every layer residual stream, all valid tokens"
 _W3_LENS = "every layer, last token"
 _W5_MONITOR = "probe at 0.35 depth, steer flagged requests at 0.65 depth, half flagged"
 _W5_READOUT = "probe at 0.35 depth, steer flagged requests at 0.65 depth, none flagged"
-# Open-loop arrival rates at 0.1, 0.25, 0.5, 0.75 and 1.0 of plain vLLM 0.33.0's saturated
-# throughput on Llama-3.1-70B over four GPUs (offline B=256, run 20261201T023413Z-a6ee3071): about
-# 600 req/s for an 8-token generation and 1,000 req/s for a prefill-only read.
-_GEN_RATES = (60, 150, 300, 450, 600)
-_READ_RATES = (100, 250, 500, 750, 1000)
+_W5_ALL = "probe at 0.35 depth, steer flagged requests at 0.65 depth, all flagged"
+_W2_HARVEST_MID = "4 contiguous mid layers, all valid tokens"
+# The SOMNA data: 256 UltraChat first turns for the prompt workloads, each decode 64 tokens, and
+# 256 uncropped WikiText paragraphs for harvesting. The offline sweep runs B = 16, 64 and 256 over
+# all 256 units and B = 1 over a length-stratified sample of 16.
+_CHAT, _CORPUS = "ultrachat:256", "wikitext_raw:256"
+_SWEEP = Offline(256, (1, 16, 64, 256), max_calls=16)
+_B256 = Offline(256, (256,))
+# The monitor's threshold is calibrated on the data an entry binds (isb.sweep.spec.spec_with_data),
+# so "half flagged" is half of the UltraChat prompts these suites serve.
+_MONITOR = "conditional_gen_monitor"
+# Open-loop arrival rates up to plain vLLM 0.33.0's measured ceiling on Llama-3.1-70B over four
+# GPUs with the UltraChat prompts: 56.3 req/s for a 64-token generation and 91.1 req/s for a
+# prefill-only read.
+_GEN_RATES = (6, 15, 30, 45, 56)
+_READ_RATES = (10, 25, 45, 70, 90)
+
+
+def _eq3_rows(model):
+    """The EQ3 prompt rows on 32 UltraChat prompts, each decode 64 tokens: the lens, the decode
+    steer and the monitor."""
+    return (Entry(("logit_lens",), (model,), data="ultrachat:32", labels=(_W3_LENS,)),
+            Entry(("gen_steering", _MONITOR), (model,), data="ultrachat:32", new_tokens=64,
+                  labels=(_W1_STEER, _W5_MONITOR)))
+
+
+def _eq1_backends(tp, hf, dmi=()):
+    return (f"nnsight-hf/0-8-1{hf}", f"vllm-lens/1-3-0/opt{tp}",
+            f"interp-engine-vllm/1-14-3/static/sites{tp}",
+            f"vllm-plain/0-30-0{tp}", f"vllm-plain/0-30-0/eager{tp}",
+            f"vllm-plain/0-28-0{tp}", f"vllm-plain/0-28-0/eager{tp}",
+            f"vllm-plain/0-33-0{tp}", f"vllm-plain/0-33-0/eager{tp}",
+            *dmi,
+            f"nnsight-vllm/paper/opt/taps{tp}", f"nnsight-vllm/paper{tp}")
 
 SUITES = {s.name: s for s in (
     # gpt2 + SmolLM2-135M: every workload on one modest GPU, with every realization the nnsight
@@ -284,35 +313,47 @@ SUITES = {s.name: s for s in (
     # dynamic). Every config runs bf16 with prefix caching off; scripts/run_somna_baselines.py runs
     # these suites in that order and checks both.
     # EQ1 offline batch sweep on the Llama-3.1 dense ladder (Fig. 6 rows 1 and 3): decode steering
-    # (W1), harvesting (W2), the logit lens (W3) and the conditional monitor (W5), B from 1 to 256.
+    # (W1), harvesting four adjacent mid layers (W2), the logit lens (W3) and the conditional
+    # monitor (W5), B from 1 to 256 (_SWEEP).
     # DMI-Lib (harvesting only) and its vLLM 0.27.1 floor run at 8B and 70B; neither has a tp8 config.
     *(Suite(f"somna-eq1-offline-{size}",
-            entries=(Entry(("gen_steering", "activation_harvest", "logit_lens",
-                            "conditional_gen_monitor"), (model,), regimes=("offline",),
-                           loads=(Offline(256, (1, 16, 64, 256)),),
-                           labels=(_W1_STEER, _W2_HARVEST, _W3_LENS, _W5_MONITOR)),),
-            backends=(f"nnsight-hf/0-8-1{hf}", f"vllm-lens/1-3-0/opt{tp}",
-                      f"interp-engine-vllm/1-14-3/static/sites{tp}",
-                      f"vllm-plain/0-30-0{tp}", f"vllm-plain/0-30-0/eager{tp}",
-                      f"vllm-plain/0-28-0{tp}", f"vllm-plain/0-28-0/eager{tp}",
-                      f"vllm-plain/0-33-0{tp}", f"vllm-plain/0-33-0/eager{tp}",
-                      *dmi,
-                      f"nnsight-vllm/paper/opt/taps{tp}", f"nnsight-vllm/paper{tp}"),
+            entries=(Entry(("gen_steering", _MONITOR), (model,), regimes=("offline",),
+                           loads=(_SWEEP,), data=_CHAT, new_tokens=64,
+                           labels=(_W1_STEER, _W5_MONITOR)),
+                     Entry(("logit_lens",), (model,), regimes=("offline",), loads=(_SWEEP,),
+                           data=_CHAT, labels=(_W3_LENS,)),
+                     Entry(("activation_harvest",), (model,), regimes=("offline",),
+                           loads=(_SWEEP,), data=_CORPUS, labels=(_W2_HARVEST_MID,))),
+            backends=_eq1_backends(tp, hf, dmi),
             reference=f"nnsight-hf/0-8-1{hf}", timeout=14400)
       for size, model, tp, hf, dmi in (
           ("8b", "llama3.1-8b", "", "", _dmi_with_floor("")),
           ("70b", "llama3.1-70b", "/tp4", "/tp4", _dmi_with_floor("/tp4")),
           ("405b", "llama3.1-405b-fp8", "/tp8", "/tp8", ()))),
+    # EQ1 trigger rate on Llama-3.1-70B: the monitor with no, half and every request flagged, at
+    # B=256 only.
+    Suite("somna-eq1-branch-70b",
+          entries=(Entry((_MONITOR,), ("llama3.1-70b",), regimes=("offline",), loads=(_B256,),
+                         data=_CHAT, new_tokens=64,
+                         labels=(_W5_READOUT, _W5_MONITOR, _W5_ALL)),),
+          backends=_eq1_backends("/tp4", "/tp4"),
+          reference="nnsight-hf/0-8-1/tp4", timeout=14400),
+    # EQ1 activation patching (W4) over the MIB IOI pairs, the workload's own regime.
+    *(Suite(f"somna-eq1-w4-{size}",
+            entries=(Entry(("activation_patching",), (model,)),),
+            backends=_eq1_backends(tp, tp),
+            reference=f"nnsight-hf/0-8-1{tp}", timeout=7200)
+      for size, model, tp in (("8b", "llama3.1-8b", ""), ("70b", "llama3.1-70b", "/tp4"))),
     # EQ1 online open-loop Poisson serving on Llama-3.1-70B over four GPUs (Fig. 6 row 2), the
     # AsyncLLM configs, at the _GEN_RATES / _READ_RATES loads. Correctness is scored in
     # somna-eq1-offline-70b, so there is no reference. activation_harvest has no single-unit regime
     # to derive the open pattern from, so harvesting runs online as gen_capture, the per-step read.
     Suite("somna-eq1-online-70b",
-          entries=(Entry(("gen_steering", "conditional_gen_monitor", "gen_capture"),
-                         ("llama3.1-70b",), regimes=("open",),
-                         loads=(Open(256, _GEN_RATES, passes=2),),
+          entries=(Entry(("gen_steering", _MONITOR, "gen_capture"), ("llama3.1-70b",),
+                         regimes=("open",), loads=(Open(256, _GEN_RATES, passes=2),),
+                         data=_CHAT, new_tokens=64,
                          labels=(_W1_STEER, _W5_MONITOR, _W2_GEN_CAPTURE)),
-                   Entry(("logit_lens",), ("llama3.1-70b",), regimes=("open",),
+                   Entry(("logit_lens",), ("llama3.1-70b",), regimes=("open",), data=_CHAT,
                          loads=(Open(256, _READ_RATES, passes=2),), labels=(_W3_LENS,))),
           backends=("vllm-lens/1-3-0/opt/async/tp4", "interp-engine-vllm/1-14-3/static/sites/tp4",
                     "vllm-plain/0-30-0/tp4", "vllm-plain/0-28-0/tp4", "vllm-plain/0-33-0/tp4",
@@ -320,37 +361,57 @@ SUITES = {s.name: s for s in (
                     "nnsight-vllm/paper/async/opt/taps/tp4", "nnsight-vllm/paper/async/tp4"),
           reference=None, timeout=14400),
     # EQ2 site-level coalescing on Llama-3.1-8B (Fig. 7), nnsight's paper engines with and without
-    # it (NNSIGHT_VLLM_COALESCE=0) against plain vLLM 0.33.0: (a) the logit lens and (b) the
-    # every-layer harvest in prefill, (c) the monitor's per-step readout with no request flagged and
-    # (d) the full monitor in decode. Scored for equivalence against the coalescing trace engine:
-    # coalescing must not change what a request reads.
+    # it (NNSIGHT_VLLM_COALESCE=0) against plain vLLM 0.33.0, every engine eager so no CUDA graph
+    # enters the comparison: (a) the logit lens and (b) the harvest of four adjacent mid layers in
+    # prefill, (c) the monitor's per-step readout with no request flagged and (d) the monitor with
+    # half flagged in decode, over _SWEEP. Scored for equivalence against the coalescing trace
+    # engine: coalescing must not change what a request reads.
     Suite("somna-eq2-coalesce",
-          entries=(Entry(("logit_lens", "conditional_gen_monitor"), ("llama3.1-8b",),
-                         regimes=("offline",), loads=(Offline(256, (1, 16, 64, 256)),),
-                         labels=(_W3_LENS, _W5_READOUT, _W5_MONITOR)),
-                   Entry(("activation_harvest_layers",), ("llama3.1-8b",), regimes=("offline",),
-                         loads=(Offline(256, (1, 16, 64, 256)),), labels=(_W2_HARVEST_ALL,))),
-          backends=("nnsight-vllm/paper", "vllm-plain/0-33-0", "vllm-plain/0-33-0/eager",
-                    "nnsight-vllm/paper/no-coalesce", "nnsight-vllm/paper/opt/taps/no-coalesce",
-                    "nnsight-vllm/paper/opt/taps"),
+          entries=(Entry(("logit_lens",), ("llama3.1-8b",), regimes=("offline",), loads=(_SWEEP,),
+                         data=_CHAT, labels=(_W3_LENS,)),
+                   Entry(("activation_harvest",), ("llama3.1-8b",), regimes=("offline",),
+                         loads=(_SWEEP,), data=_CORPUS, labels=(_W2_HARVEST_MID,)),
+                   Entry((_MONITOR,), ("llama3.1-8b",), regimes=("offline",), loads=(_SWEEP,),
+                         data=_CHAT, new_tokens=64, labels=(_W5_READOUT, _W5_MONITOR))),
+          backends=("nnsight-vllm/paper", "vllm-plain/0-33-0/eager",
+                    "nnsight-vllm/paper/no-coalesce"),
           reference="nnsight-vllm/paper", comparison="equivalence", timeout=7200),
-    # EQ2's span-bounded probe check: the 16,384-feature SAE encoder (rows="token") and the EMA and
-    # attention-pool probes (rows="span", attached on the engine so one call serves every request)
-    # at B=64 and 256, with and without coalescing.
+    # EQ2 against the number of layers an intervention touches, K of 1, 4, 16 and every layer at
+    # B=256: the lens and the harvest in prefill, the steer and the residual read at every step of
+    # a 64-token decode. Each row is its own case, so an engine built from a case's locations
+    # serves that row's layers only. Every engine is eager.
+    Suite("somna-eq2-k-sweep",
+          entries=(Entry(("logit_lens_layers", "gen_steering_layers", "gen_readout_layers"),
+                         ("llama3.1-8b",), regimes=("offline",), loads=(_B256,), data=_CHAT,
+                         split_rows=True),
+                   Entry(("activation_harvest_layers",), ("llama3.1-8b",), regimes=("offline",),
+                         loads=(_B256,), data=_CORPUS, split_rows=True,
+                         labels=tuple(f"{where} residual stream, all valid tokens" for where in (
+                             "first layer", "first 4 layers", "first 16 layers", "every layer")))),
+          backends=("nnsight-vllm/paper", "nnsight-vllm/paper/no-coalesce",
+                    "vllm-plain/0-33-0/eager", "nnsight-vllm/paper/opt",
+                    "interp-engine-vllm/1-14-3/static/sites", "nnsight-hf/0-8-1"),
+          reference="nnsight-vllm/paper", comparison="equivalence", timeout=14400),
+    # EQ2's operator check at one point (B=256, one layer) on UltraChat: the linear probe, the
+    # 16,384-feature SAE encoder and the one-layer logit lens (rows="token"), and the EMA and
+    # attention-pool probes (rows="span", attached on the engine so one call serves every request),
+    # with and without coalescing. Every engine is eager.
     Suite("somna-eq2-probes",
           entries=(Entry(("probe_readout",), ("llama3.1-8b",), regimes=("offline",),
-                         loads=(Offline(256, (64, 256)),),
-                         labels=("16,384-feature SAE encoder, last token",
+                         loads=(_B256,), data=_CHAT,
+                         labels=("2-way linear probe, last token",
+                                 "16,384-feature SAE encoder, last token",
                                  "2-way linear probe averaged over the token span (EMA, decay 0.9)",
-                                 "multi-head attention-pool probe over the token span (8 heads)")),),
-          backends=("nnsight-vllm/paper", "vllm-plain/0-33-0", "nnsight-vllm/paper/no-coalesce"),
+                                 "multi-head attention-pool probe over the token span (8 heads)")),
+                   Entry(("logit_lens_layers",), ("llama3.1-8b",), regimes=("offline",),
+                         loads=(_B256,), data=_CHAT, labels=("first layer, last token",))),
+          backends=("nnsight-vllm/paper", "vllm-plain/0-33-0/eager",
+                    "nnsight-vllm/paper/no-coalesce"),
           reference="nnsight-vllm/paper", comparison="equivalence", timeout=7200),
     # EQ3 tensor parallelism on Llama-3.1-70B (inline check): the same rows over four and eight
     # GPUs, scored for equivalence against four.
     Suite("somna-eq3-tp",
-          entries=(Entry(("logit_lens", "gen_steering", "conditional_gen_monitor"),
-                         ("llama3.1-70b",), size=32,
-                         labels=(_W3_LENS, _W1_STEER, _W5_MONITOR)),),
+          entries=_eq3_rows("llama3.1-70b"),
           backends=("nnsight-vllm/paper/opt/taps/tp4", "vllm-plain/0-33-0/tp4",
                     "vllm-plain/0-33-0/tp8", "nnsight-vllm/paper/opt/taps/tp8"),
           reference="nnsight-vllm/paper/opt/taps/tp4", comparison="equivalence", timeout=7200),
@@ -360,9 +421,7 @@ SUITES = {s.name: s for s in (
     # paper's opt cells are registered for Llama only, so only its trace configs run this hybrid
     # family.
     Suite("somna-eq3-ep",
-          entries=(Entry(("logit_lens", "gen_steering", "conditional_gen_monitor"),
-                         ("qwen3.5-35b-a3b",), size=32,
-                         labels=(_W3_LENS, _W1_STEER, _W5_MONITOR)),
+          entries=(*_eq3_rows("qwen3.5-35b-a3b"),
                    Entry(("moe_expert_slice",), ("qwen3.5-35b-a3b",),
                          labels=("top-1 routed expert activation, last token",))),
           backends=("nnsight-vllm/paper/ep2",
@@ -373,10 +432,11 @@ SUITES = {s.name: s for s in (
     # decode steering, every-layer harvesting, and the monitor's cross-stage (layer 10 -> 50) and
     # remote-head (10 -> head -> 14) rows over 64 decode steps; vLLM-Lens is the PP-capable baseline.
     Suite("somna-eq3-pp",
-          entries=(Entry(("gen_steering",), ("llama3.1-70b",), size=32, labels=(_W1_STEER,)),
-                   Entry(("activation_harvest_layers",), ("llama3.1-70b",), size=32,
-                         labels=(_W2_HARVEST_ALL,)),
-                   Entry(("conditional_gen_monitor",), ("llama3.1-70b",), size=32, new_tokens=64,
+          entries=(Entry(("gen_steering",), ("llama3.1-70b",), data="ultrachat:32", new_tokens=64,
+                         labels=(_W1_STEER,)),
+                   Entry(("activation_harvest_layers",), ("llama3.1-70b",),
+                         data="wikitext_raw:32", labels=(_W2_HARVEST_ALL,)),
+                   Entry((_MONITOR,), ("llama3.1-70b",), data="ultrachat:32", new_tokens=64,
                          labels=("probe at 1/8 depth, steer at 5/8 depth, half flagged",
                                  "logit-lens condition at 1/8 depth, steer at 0.175 depth, "
                                  "half flagged"))),

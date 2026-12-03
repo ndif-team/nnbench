@@ -323,8 +323,21 @@ def spec_with_data(spec: CellConfig, ref) -> CellConfig:
             rebound.append(ExecutionRegime(w.kind, list(units), new_tokens=w.new_tokens,
                                            aggregate=w.aggregate,
                                            data_knobs=dict(knobs), data_name=ref.name))
+    # a threshold calibrated on the regime's prompts (`calibrate_on`) follows them to the new
+    # source, so a stated trigger rate stays a share of the prompts the regimes serve
+    source = f"{ref.name}:{len(units)}"
+
+    def moved(params):
+        return {**params, "calibrate_on": source} if "calibrate_on" in params else params
+
+    effect = spec.effect and dataclasses.replace(
+        spec.effect, baseline_params=moved(spec.effect.baseline_params),
+        perturbed_params=moved(spec.effect.perturbed_params))
     return dataclasses.replace(
-        spec, name=f"{spec.name}@{ref.name.replace('/', '-')}", regimes=rebound)
+        spec, name=f"{spec.name}@{ref.name.replace('/', '-')}", regimes=rebound,
+        tasks=[dataclasses.replace(t, params=moved(t.params)) for t in spec.tasks],
+        baseline=dataclasses.replace(spec.baseline, params=moved(spec.baseline.params)),
+        effect=effect)
 
 
 # ---- workloads ---------------------------------------------------------------
@@ -364,8 +377,25 @@ class FirstLayers:
         if self.below_final:
             k = min(k, n_layers - 1)
         if k > n_layers:
-            raise ValueError(f"{k} layers requested of a {n_layers}-layer model")
+            raise NotApplicable(f"{k} layers requested of a {n_layers}-layer model")
         return list(range(k))
+
+
+@dataclass(frozen=True)
+class MidContiguousLayers:
+    """`count` adjacent layers centred on half depth: `n_layers // 2 - count // 2` and the
+    `count - 1` after it (layers 14 to 17 of 32 for `count=4`)."""
+    count: int
+
+    def __post_init__(self):
+        if self.count < 1:
+            raise ValueError("layer count must be positive")
+
+    def resolve(self, n_layers: int) -> list:
+        if self.count > n_layers:
+            raise NotApplicable(f"{self.count} layers requested of a {n_layers}-layer model")
+        start = n_layers // 2 - self.count // 2
+        return [start + i for i in range(self.count)]
 
 
 @dataclass(frozen=True)
@@ -487,7 +517,7 @@ class NotApplicable(Exception):
 def _resolve(value, model, needs: set):
     if isinstance(value, Depth):
         return value.resolve(model.n_layers)
-    if isinstance(value, FirstLayers):
+    if isinstance(value, (FirstLayers, MidContiguousLayers)):
         return value.resolve(model.n_layers)
     if isinstance(value, Asset):
         needs.add(f"asset:{value.name}")

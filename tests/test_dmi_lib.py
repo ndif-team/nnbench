@@ -267,6 +267,10 @@ def test_eq1_suites_run_dmi_beside_its_floor_where_configs_exist(cells):
         assert harvest
         for spec in harvest:
             assert get_cell(spec.methodology, spec.family, "dmi_lib") is cells.activation_harvest
-            (layer,) = session.spec_harvest_layers(spec)
-            assert backend.capture_plan([layer], spec.n_layers)["hooks"] == "resid_pre"
+            # the four adjacent mid layers: one inclusive resid_pre range of exactly four layers
+            layers = session.spec_harvest_layers(spec)
+            start = spec.n_layers // 2 - 2
+            assert layers == [start, start + 1, start + 2, start + 3]
+            assert backend.capture_plan(layers, spec.n_layers) == {
+                "hooks": "resid_pre", "layers": [start + 1, start + 4]}
     assert not any("dmi-lib" in b for b in SUITES["somna-eq1-offline-405b"].backends)

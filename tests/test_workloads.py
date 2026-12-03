@@ -14,7 +14,8 @@ from isb.workloads import WORKLOADS, case  # noqa: E402
 
 
 def test_one_workload_per_methodology_named_by_it():
-    assert all(w.name == w.methodology or w.name == f"{w.methodology}_layers" for w in WORKLOADS.values())
+    # gen_readout_layers is gen_capture's layer-count workload, named for the read it sweeps
+    assert all(w.name == w.methodology or w.name.endswith("_layers") for w in WORKLOADS.values())
 
 
 def test_workloads_reject_realization_params():

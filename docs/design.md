@@ -1699,7 +1699,15 @@ evaluation's `somna-eq*` suites run through `bench.py` (`scripts/run_somna_basel
 EQ1-EQ3 baselines first and checks bf16 and prefix caching off). A suite entry may keep only some
 rows (`labels`, each of which one of its workloads must have) and set the decode length of every
 generation regime (`new_tokens`); the SOMNA suites use both to run only the rows their figures and
-table plot. Its EQ5 measurements (decode
+table plot. Since 2026-12-03 they bind 256 UltraChat first turns (64 decode tokens) and 256
+uncropped WikiText paragraphs, and sweep B = 1 (a 16-unit stratified sample), 16, 64 and 256; the
+harvest row is four adjacent mid layers (`MidContiguousLayers`), and the `*_layers` workloads
+(`logit_lens_layers`, `activation_harvest_layers`, `gen_steering_layers`, `gen_readout_layers`)
+carry the K = 1, 4, 16 and every-layer rows of `somna-eq2-k-sweep` (the decode cells take
+`layers`: a write gives each listed layer `alpha / K`, a read returns `[new_tokens, B, K, d]`).
+Rebinding a case's data (`spec_with_data`) also moves a `calibrate_on` threshold set to the new
+source, so the monitor's "half flagged" is half of the prompts the suite serves. Its EQ5
+measurements (decode
 TPOT against tapped layers, salted prefix-cache TTFT and pollution, AST instrumentation, mixed
 traffic) need engine options and request mixes no cell expresses, so `scripts/somna_eq5.py` runs
 them directly on the paper image, one container per engine.
@@ -1805,6 +1813,23 @@ same workloads; 128 requests at 4, 16 and 64 per second; HF and the async engine
 a time like HF, so its open-loop latency follows from its single-request time. The async engine's
 offline rows run each chunk as B gathered requests on the same engine (2026-10-24; the earlier
 second, sync engine is gone).
+
+**Capped offline regimes (2026-12-03).** `Offline(units, batch_sizes, max_calls=N)` holds a regime
+to N calls: a batch size that would need more runs the length-stratified sample of `B * N` units
+(`stratified`: every stride-th unit of the pool sorted by character length, in source order) and
+records the pool size as `sampled_from`. A sampled regime serves different units from its
+siblings, so it keeps its own per-unit reference (`offline_perprompt/b<B>`). An uncapped regime's
+record and experiment id are unchanged.
+
+**Token times (2026-12-03).** A generating request reports its time to first token and its mean
+time per later token to a process-wide collector (`isb/perf/load.py`), which each runner drains
+before a pass and keeps for timed passes; `LoadResult.summary()` gains `ttft_*` and `tpot_*` keys
+when a request reported. The time is taken where tokens arrive: the request's stream on the async
+engines, a timestamp-only streamer on HF `generate`, interp-engine's decode steps. A blocking
+`LLM.generate` call reports vLLM's own `RequestOutput.metrics`, present only when the engine keeps
+stats; a blocking nnsight trace exposes neither, so those rows carry no token times. The first
+token counts from the moment the request is handed to the engine, so open-loop queueing before
+that is in `request_ms` only.
 
 ### 12.18 Latency breakdown and run audit (2026-10-26 to 2026-10-29)
 

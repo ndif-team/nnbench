@@ -179,8 +179,10 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
 
 
 @cell("gen_capture", family="llama", backend="nnsight_opt")
-def gen_capture(be, model, units, *, layer, new_tokens, export=True, bound="bounded",
-                residual=None):
+def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export=True,
+                bound="bounded", residual=None):
+    """`layers` replaces `layer`: each step saves the newest fused row after each listed layer,
+    `[new_tokens, B, len(layers), d]`."""
     import nnsight
     from isb.methodologies.gen_steering import _check_bound
     from isb.methodologies.observations import record_resolved
@@ -191,25 +193,32 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, bound="boun
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
     attach = be.attach
-    key = ("gen_capture", layer, attach)
+    idx = (layer,) if layers is None else tuple(layers)
+    key = ("gen_capture", idx, attach)
     if not _ensure(be, key):
-        block = model.model.layers[layer]
+        blocks = [model.model.layers[i] for i in idx]
         if attach:
             sum_cpu = be.ensure_attached(model, ("sum_last_cpu",), SumLastCpu, rows="token")
             with model.edit(name=EDIT) as (tracer, edit):
                 rows = nnsight.save([])
                 for _ in tracer.all():
-                    out = block.output
-                    rows.append(sum_cpu(out[0][-1:], out[1][-1:]))
+                    for block in blocks:                    # forward order
+                        out = block.output
+                        rows.append(sum_cpu(out[0][-1:], out[1][-1:]))
         else:
             with model.edit(name=EDIT) as (tracer, edit):
                 rows = nnsight.save([])
                 for _ in tracer.all():
-                    out = block.output
-                    rows.append((out[0][-1:] + out[1][-1:]).cpu())
+                    for block in blocks:
+                        out = block.output
+                        rows.append((out[0][-1:] + out[1][-1:]).cpu())
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units, max_tokens=new_tokens)
-    return torch.stack([torch.cat(s["rows"], dim=0) for s in saves], dim=1)
+    # each request saved one [1, d] row per step and layer, steps outermost
+    out = torch.stack([torch.cat(s["rows"], dim=0) for s in saves], dim=1)   # [steps * K, B, d]
+    if layers is None:
+        return out
+    return out.reshape(new_tokens, len(idx), *out.shape[1:]).transpose(1, 2)
 
 
 @cell("steering", family="llama", backend="nnsight_opt")
@@ -262,39 +271,43 @@ def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="
 
 @cell("gen_steering", family="llama", backend="nnsight_opt")
 def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
-                 scale_by="mean_norm", check=False):
+                 scale_by="mean_norm", layers=None, check=False):
     """A timed call returns the tokens each steered request generated, `[new_tokens, B, 1]`; a
     check call's edit also saves each step's engine logits, `[new_tokens, B, vocab]`. At `alpha=0`
-    a timed call is the plain generation, with no edit installed."""
+    a timed call is the plain generation, with no edit installed. `layers` replaces `layer`: each
+    listed block is written in forward order, `alpha / len(layers)` each."""
     if alpha == 0 and not check:
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
     attach = be.attach
-    key = ("gen_steering", layer, target, alpha, scale_by, check, attach)
+    idx = (layer,) if layers is None else tuple(layers)
+    share = alpha / len(idx)
+    key = ("gen_steering", idx, target, alpha, scale_by, check, attach)
     if not _ensure(be, key):
         import nnsight
 
         unit = checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
-        block = model.model.layers[layer]
+        blocks = [model.model.layers[i] for i in idx]
         if attach and alpha != 0:
             dtype = model.lm_head.weight.dtype
             steer_op = be.ensure_attached(
-                model, ("steer_op", target, float(alpha), str(dtype)),
-                lambda: SteerOp(unit.to(dtype=dtype), alpha), rows="token",
+                model, ("steer_op", target, float(share), str(dtype)),
+                lambda: SteerOp(unit.to(dtype=dtype), share), rows="token",
             )
             with model.edit(name=EDIT) as (tracer, edit):
                 if check:
                     rows = nnsight.save([])
                 direction = None
                 for _ in tracer.all():
-                    out = block.output
-                    if scale_by == "mean_norm" and out[0].shape[0] > 1:
-                        if direction is None:
-                            direction = unit.to(device=out[0].device, dtype=out[0].dtype)
-                        stream = out[0] + out[1]
-                        out[0].add_((alpha * stream.norm(dim=-1).mean()) * direction)
-                    else:
-                        out[0].add_(steer_op(out[0], out[1]))
+                    for block in blocks:
+                        out = block.output
+                        if scale_by == "mean_norm" and out[0].shape[0] > 1:
+                            if direction is None:
+                                direction = unit.to(device=out[0].device, dtype=out[0].dtype)
+                            stream = out[0] + out[1]
+                            out[0].add_((share * stream.norm(dim=-1).mean()) * direction)
+                        else:
+                            out[0].add_(steer_op(out[0], out[1]))
                     if check:
                         rows.append(model.logits[-1:].cpu())
         else:
@@ -304,15 +317,16 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
                 direction = None                              # moved onto the stream once per request
                 for _ in tracer.all():                                # prefill and every decode step
                     if alpha != 0:
-                        out = block.output
-                        if direction is None:
-                            direction = unit.to(device=out[0].device, dtype=out[0].dtype)
-                        stream = out[0] + out[1]
-                        if scale_by == "mean_norm":
-                            scale = stream.norm(dim=-1).mean()
-                        else:
-                            scale = stream.norm(dim=-1, keepdim=True)
-                        out[0][:] += (alpha * scale) * direction
+                        for block in blocks:
+                            out = block.output
+                            if direction is None:
+                                direction = unit.to(device=out[0].device, dtype=out[0].dtype)
+                            stream = out[0] + out[1]
+                            if scale_by == "mean_norm":
+                                scale = stream.norm(dim=-1).mean()
+                            else:
+                                scale = stream.norm(dim=-1, keepdim=True)
+                            out[0][:] += (share * scale) * direction
                     if check:
                         rows.append(model.logits[-1:].cpu())
         be.remember_edit(key, edit)
