@@ -22,23 +22,33 @@ Parts, each a list of measurement points; every point loads one engine in its ow
           state, and decode TPOT of requests running an edit that reads the attention's
           `self_qkv_proj_0` every step, against Unhooked requests before and after the module
           was instrumented.
-  mixed   Unhooked TPOT in a continuous batch of 20 requests on the tapped engine when 0%, 10% and
-          50% of them run the installed steering edit (TPOT is per decode step of the whole batch,
-          which every request in it shares).
+  mixed   multi-tenant serving: 64 UltraChat requests of 64 tokens submitted together to one
+          serving engine (AsyncLLM, continuous batching), a share f of 0, 0.1, 0.25, 0.5 or 1.0 of
+          them hooked, the hooked ones cycling distinct programs: a steer at a quarter depth, a
+          linear probe at half depth, a residual read at three quarters depth and, on nnsight,
+          an ad-hoc trace. Reported per f: the unhooked tenants' P50 and P99 TTFT and TPOT, each
+          request clocked on its own stream, and the batch's throughput. Engines: plain vLLM (no
+          hooked tenant, f=0 only), SOMNA with those layers declared taps, SOMNA dynamic (eager),
+          and vLLM-Lens 1.3.0 in its own image (per-request Hook functions; no ad-hoc form).
+
+The taps and ast parts time UltraChat prompts over 64 decode tokens.
 
   python scripts/somna_eq5.py sweep --gpu 0 --out runs/somna-eq5      # every part, Docker
   python scripts/somna_eq5.py sweep --parts taps --local ...          # in this environment
   python scripts/somna_eq5.py point --spec '{...}' --out F.json       # one point (in-container)
 
 `sweep` runs each point in the nnsight-vllm/paper image (vLLM 0.33.0 with the paper branch; plain
-vLLM points run that image's vLLM), writes `<out>/<point>.json` and `<out>/eq5.json`.
+vLLM points run that image's vLLM; the vLLM-Lens point runs in vllm-lens/1-3-0's), writes
+`<out>/<point>.json` and `<out>/eq5.json`.
 `bench.py build nnsight-vllm/paper` builds the image. Entry points run under a main guard (vLLM
 spawns its engine core).
 """
 from __future__ import annotations
 
 import argparse
+import contextvars
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -52,7 +62,13 @@ sys.path.insert(0, str(ROOT))
 TAP_COUNTS = (0, 1, 2, 4, 8, "all")
 EDIT = "eq5"
 SYSTEM_TOKENS, SUFFIX_TOKENS = 2048, 64
-MIXED_BATCH, MIXED_FRACTIONS = 20, (0.0, 0.1, 0.5)
+MIXED_BATCH, MIXED_FRACTIONS = 64, (0.0, 0.1, 0.25, 0.5, 1.0)
+# The programs an engine's hooked tenants cycle through. Plain vLLM has none; a vLLM-Lens hook is
+# already a per-request function, so it has no separate ad-hoc form.
+PROGRAMS = {"vllm": (), "somna-taps": ("steer", "probe", "readout", "adhoc"),
+            "somna-dynamic": ("steer", "probe", "readout", "adhoc"),
+            "vllm-lens": ("steer", "probe", "readout")}
+LENS_CONFIG = "vllm-lens/1-3-0"
 _TEXT = ("The history of the printing press begins in the fifteenth century, when movable type "
          "spread from Mainz across Europe and changed how knowledge was copied, sold and read. ")
 _OTHER = ("Rivers carve valleys over millions of years; sediment settles in deltas, and the "
@@ -94,11 +110,14 @@ def points(model="llama3.1-8b", parts=("taps", "prefix", "ast", "mixed"), *, bat
                         "probes": probes if pollution else 0, "alpha": 6.0})
     if "ast" in parts:
         out.append({**common, "part": "ast", "name": "ast-somna-dynamic", "engine": "somna-dynamic",
-                    "layer": half, "batch_size": 16, "new_tokens": 32, "trials": trials})
+                    "layer": half, "batch_size": 16, "new_tokens": new_tokens, "trials": trials})
     if "mixed" in parts:
-        out.append({**common, "part": "mixed", "name": "mixed-somna-taps", "engine": "somna-taps",
-                    "layer": half, "batch": MIXED_BATCH, "fractions": list(MIXED_FRACTIONS),
-                    "new_tokens": 32, "trials": trials})
+        layers = {"steer": m.n_layers // 4, "probe": half, "readout": 3 * m.n_layers // 4}
+        for engine, programs in PROGRAMS.items():
+            out.append({**common, "part": "mixed", "name": f"mixed-{engine}", "engine": engine,
+                        "layers": layers, "batch": MIXED_BATCH, "programs": list(programs),
+                        "fractions": list(MIXED_FRACTIONS) if programs else [0.0],
+                        "new_tokens": new_tokens, "trials": trials})
     return out
 
 
@@ -113,6 +132,40 @@ def hooked_count(fraction, batch):
     return round(fraction * batch)
 
 
+def tenants(fraction, batch, programs):
+    """Each request's program in a batch with the share `fraction` hooked: the hooked requests
+    spread evenly through the batch and cycling `programs`, every other request "unhooked"."""
+    hooked = hooked_count(fraction, batch)
+    if hooked and not programs:
+        raise ValueError("this engine has no program to hook a request with")
+    out = ["unhooked"] * batch
+    for k in range(hooked):
+        out[k * batch // hooked] = programs[k % len(programs)]
+    return out
+
+
+def _percentile(values, q):
+    """Nearest-rank percentile of `values`, None when there are none."""
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(q / 100 * len(ordered)) - 1)] if ordered else None
+
+
+def tenant_summary(passes):
+    """One hooked share's result from its timed passes, each `(records, wall_s)` with a record per
+    request (`program`, `tokens`, and `start`, `first`, `last` in seconds): the unhooked tenants'
+    P50 and P99 time to first token and time per later token over every pass, and the median
+    pass's throughput in generated tokens per second over all tenants."""
+    unhooked = [r for records, _ in passes for r in records if r["program"] == "unhooked"]
+    ttft = [(r["first"] - r["start"]) * 1e3 for r in unhooked]
+    tpot = [(r["last"] - r["first"]) / (r["tokens"] - 1) * 1e3 for r in unhooked if r["tokens"] > 1]
+    return {"requests": len(passes[0][0]),
+            "unhooked_requests": sum(r["program"] == "unhooked" for r in passes[0][0]),
+            "unhooked_ttft_p50_ms": _percentile(ttft, 50), "unhooked_ttft_p99_ms": _percentile(ttft, 99),
+            "unhooked_tpot_p50_ms": _percentile(tpot, 50), "unhooked_tpot_p99_ms": _percentile(tpot, 99),
+            "throughput_tok_s": statistics.median(
+                sum(r["tokens"] for r in records) / wall for records, wall in passes)}
+
+
 def pollution(reference, observed):
     """Percent of requests whose (tokens, logprobs) differ from their unperturbed reference."""
     if len(reference) != len(observed) or not reference:
@@ -120,8 +173,9 @@ def pollution(reference, observed):
     return 100.0 * sum(r != o for r, o in zip(reference, observed)) / len(reference)
 
 
-def docker_argv(image, gpu, out_dir, spec_json, out_name):
-    """One point in its own container: the repo read-only, the model cache volume, one GPU."""
+def docker_argv(image, gpu, out_dir, spec_json, out_name, script="scripts/somna_eq5.py"):
+    """One point of `script` in its own container: the repo read-only, the model cache volume,
+    one GPU."""
     env = {"PYTHONPATH": "/workspace", "PYTHONDONTWRITEBYTECODE": "1", "HF_HOME": "/models",
            "HF_HUB_CACHE": "/models/hub", "XDG_CACHE_HOME": "/tmp/cache", "VLLM_CACHE_ROOT":
            "/tmp/vllm", "TORCHINDUCTOR_CACHE_DIR": "/tmp/torchinductor",
@@ -135,7 +189,7 @@ def docker_argv(image, gpu, out_dir, spec_json, out_name):
             "-v", f"{os.environ.get('ISB_MODEL_CACHE', 'isb-model-cache')}:/models"]
     for key, value in env.items():
         argv += ["-e", f"{key}={value}"]
-    return argv + ["--entrypoint", "python3", image, "scripts/somna_eq5.py", "point",
+    return argv + ["--entrypoint", "python3", image, script, "point",
                    "--spec", spec_json, "--out", f"/output/{out_name}"]
 
 
@@ -163,9 +217,19 @@ def _prompt(tokenizer, system, i):
     return {"prompt_token_ids": system + _ids(tokenizer, _OTHER, SUFFIX_TOKENS, offset=7 * i)}
 
 
+_COMMON = {"dtype": "bfloat16", "gpu_memory_utilization": 0.85, "max_model_len": 4096,
+           "enable_chunked_prefill": False}
+
+
+def _chat(n):
+    """The first `n` UltraChat prompts (data/ultrachat)."""
+    from isb.data import DataRef, load_data
+
+    return list(load_data(DataRef("ultrachat", n))[0])
+
+
 def _engine(spec, *, taps=(), prefix_caching=False):
-    common = {"dtype": "bfloat16", "gpu_memory_utilization": 0.85, "max_model_len": 4096,
-              "enable_prefix_caching": prefix_caching, "enable_chunked_prefill": False}
+    common = {**_COMMON, "enable_prefix_caching": prefix_caching}
     if spec["engine"].startswith("vllm"):
         from vllm import LLM
 
@@ -250,7 +314,7 @@ def run_taps(spec):
         edits = []                                          # k=0: declared tap, no edit
     result = {"tapped_layers": len(layers), "declared_taps": len(taps), "tpot_ms": {}}
     for b in spec["batch_sizes"]:
-        prompts = [{"prompt_token_ids": _ids(tok, _TEXT, 32, offset=3 * i)} for i in range(b)]
+        prompts = _chat(b)
         long_s = _median_s(lambda: _plain(model, prompts, spec["new_tokens"], edits=edits),
                            spec["trials"])
         short_s = _median_s(lambda: _plain(model, prompts, 1, edits=edits), spec["trials"])
@@ -335,9 +399,8 @@ def run_prefix(spec):
 
 def run_ast(spec):
     model = _engine(spec)                                   # untapped: the dynamic, eager engine
-    tok = _tokenizer(model)
     layer, b, n = spec["layer"], spec["batch_size"], spec["new_tokens"]
-    prompts = [{"prompt_token_ids": _ids(tok, _TEXT, 32, offset=3 * i)} for i in range(b)]
+    prompts = _chat(b)
 
     def tpot(edits):
         long_s = _median_s(lambda: _plain(model, prompts, n, edits=edits), spec["trials"])
@@ -371,27 +434,184 @@ def run_ast(spec):
                         "unhooked_after": tpot([])}}
 
 
-def run_mixed(spec):
+_REQUEST = contextvars.ContextVar("eq5_request", default=None)
+
+
+def clock_streams(engine):
+    """Wrap `engine.generate`, AsyncLLM's one stream per request, so each stream stamps the record
+    its submitting task holds in `_REQUEST`: the arrival of its first and its latest token and the
+    token count (`token_ids` are cumulative). A stream submitted with no record is passed through."""
+    generate = engine.generate
+
+    async def clocked(*args, **kwargs):
+        record = _REQUEST.get()
+        async for output in generate(*args, **kwargs):
+            count = len(output.outputs[0].token_ids) if record is not None and output.outputs else 0
+            if record is not None and count > record["tokens"]:
+                now = time.perf_counter()
+                record.setdefault("first", now)
+                record["last"], record["tokens"] = now, count
+            yield output
+
+    engine.generate = clocked
+
+
+def _probe_vector(direction):
+    """A fixed unit probe direction of the stream's width (seeded), fp32 on the CPU."""
+    import torch
+    import torch.nn.functional as F
+
+    return F.normalize(torch.randn(direction.shape[-1], generator=torch.Generator().manual_seed(0)),
+                       dim=0)
+
+
+def _plain_tenants(spec, run, n, eager=False):
+    """Plain vLLM's serving engine and its one request form."""
+    import uuid
+
     from vllm import SamplingParams
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.usage.usage_lib import UsageContext
+    from vllm.v1.engine.async_llm import AsyncLLM
 
-    layer, batch, n = spec["layer"], spec["batch"], spec["new_tokens"]
-    model = _engine(spec, taps=[f"model.layers.{layer}.output"])
-    tok = _tokenizer(model)
-    _install_steer(model, [layer], _direction(spec, tok))
-    prompts = [{"prompt_token_ids": _ids(tok, _TEXT, 32, offset=3 * i)} for i in range(batch)]
-    result = {"tpot_ms": {}}
+    # LLM_CLASS: the scheduler defaults `vllm.LLM` derives, as backends/vllm-plain builds it
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(model=spec["repo"], enforce_eager=eager, disable_log_stats=True,
+                        enable_prefix_caching=False, **_COMMON),
+        usage_context=UsageContext.LLM_CLASS)
+
+    async def submit(prompt, program, extra=None):
+        params = SamplingParams(max_tokens=n, min_tokens=n, temperature=0.0, ignore_eos=True,
+                                extra_args=extra)
+        async for _ in engine.generate(prompt, params, uuid.uuid4().hex):
+            pass
+
+    return engine, submit
+
+
+def _lens_tenants(spec, run, n):
+    """vLLM-Lens on AsyncLLM (its plugin patches `AsyncLLM.generate`; built eager, as
+    backends/vllm-lens builds it): a hooked request carries its program as one Hook function in
+    `extra_args["apply_hooks"]`, which the worker runs on that request's rows (`fn(ctx, h)`, a
+    returned tensor replaces the stream, `ctx.saved` returns with the output)."""
+    from transformers import AutoTokenizer
+    from vllm_lens import Hook
+
+    engine, plain = _plain_tenants(spec, run, n, eager=True)
+    direction = _direction(spec, AutoTokenizer.from_pretrained(spec["repo"]))
+    probe = _probe_vector(direction)
+
+    def steer(ctx, h):
+        return h + direction.to(device=h.device, dtype=h.dtype)
+
+    def score(ctx, h):
+        ctx.saved.setdefault("scores", []).append((h[-1:].float() @ probe.to(h.device)).cpu())
+
+    def read(ctx, h):
+        ctx.saved.setdefault("rows", []).append(h[-1:].cpu())
+
+    hooks = {name: Hook(fn=fn, layer_indices=[spec["layers"][name]])
+             for name, fn in (("steer", steer), ("probe", score), ("readout", read))}
+
+    async def submit(prompt, program):
+        # the plugin pops the hooks off the request's own extra_args, so each gets a fresh dict
+        await plain(prompt, program,
+                    None if program == "unhooked" else {"apply_hooks": [hooks[program]]})
+
+    return engine, submit
+
+
+def _somna_tenants(spec, run, n):
+    """nnsight's serving engine with three named edits installed (`async with model.edit(name=...)`,
+    nnsight docs/models/vllm-editing.md): a request runs the one it names (`edits=[name]`), none
+    (`edits=[]`, the unhooked tenant), or its own ad-hoc trace with no installed edit. With
+    `somna-taps` the three layers are declared taps, else the engine is eager."""
+    import types
+
+    import nnsight
+    from nnsight.modeling.vllm import VLLM
+
+    layers = spec["layers"]
+    taps = ([f"model.layers.{i}.output" for i in sorted(set(layers.values()))]
+            if spec["engine"] == "somna-taps" else [])
+    model = VLLM(spec["repo"], mode="async", dispatch=True, disable_log_stats=True, taps=taps,
+                 enable_prefix_caching=False, **_COMMON)
+    direction = _direction(spec, model.tokenizer)
+    steer = types.SimpleNamespace(v=direction, moved=None)
+    probe = types.SimpleNamespace(v=_probe_vector(direction), moved=None)
+    steer_block, probe_block, read_block = (model.model.layers[layers[name]]
+                                            for name in ("steer", "probe", "readout"))
+    sampling = {"max_tokens": n, "min_tokens": n, "temperature": 0.0, "ignore_eos": True}
+
+    async def install():
+        async with model.edit(name="steer") as (tracer, edit):
+            for _ in tracer.all():
+                out = steer_block.output
+                if steer.moved is None or steer.moved.device != out[0].device or steer.moved.dtype != out[0].dtype:
+                    steer.moved = steer.v.to(device=out[0].device, dtype=out[0].dtype)
+                out[0].add_(steer.moved)
+        async with model.edit(name="probe") as (tracer, edit):
+            scores = nnsight.save([])
+            for _ in tracer.all():
+                out = probe_block.output
+                if probe.moved is None or probe.moved.device != out[0].device or probe.moved.dtype != out[0].dtype:
+                    probe.moved = probe.v.to(device=out[0].device, dtype=out[0].dtype)
+                scores.append(((out[0][-1:] + out[1][-1:]) @ probe.moved).cpu())
+        async with model.edit(name="readout") as (tracer, edit):
+            rows = nnsight.save([])
+            for _ in tracer.all():
+                out = read_block.output
+                rows.append((out[0][-1:] + out[1][-1:]).cpu())
+
+    run(install())
+
+    async def submit(prompt, program):
+        if program != "adhoc":
+            await model.generate(prompt, edits=[] if program == "unhooked" else [program],
+                                 **sampling)
+            return
+        with model.trace(prompt, edits=[], **sampling) as tracer:
+            rows = list().save()  # noqa: F841  (made in the trace frame; appended per step)
+            for step in tracer.iter[0:n]:
+                out = probe_block.output
+                rows.append((out[0][-1:] + out[1][-1:]).cpu())
+        async for _ in tracer.backend:               # the with-exit already submitted the request
+            pass
+
+    return model.vllm_entrypoint, submit
+
+
+def run_mixed(spec):
+    import asyncio
+
+    batch, n = spec["batch"], spec["new_tokens"]
+    loop = asyncio.new_event_loop()                  # one loop for the engine's whole life
+    build = {"vllm": _plain_tenants, "vllm-lens": _lens_tenants}.get(spec["engine"], _somna_tenants)
+    engine, submit = build(spec, loop.run_until_complete, n)
+    clock_streams(engine)
+    prompts = _chat(batch)
+
+    async def request(prompt, program):
+        record = {"program": program, "tokens": 0, "start": time.perf_counter()}
+        _REQUEST.set(record)                         # this task's; its streams stamp it
+        await submit(prompt, program)
+        return record
+
+    async def one_pass(programs):
+        start = time.perf_counter()
+        records = await asyncio.gather(*(request(p, g) for p, g in zip(prompts, programs)))
+        return list(records), time.perf_counter() - start
+
+    result = {"programs": spec["programs"], "by_fraction": {}}
     for fraction in spec["fractions"]:
-        hooked = hooked_count(fraction, batch)
-
-        def run(tokens):
-            params = [SamplingParams(max_tokens=tokens, min_tokens=tokens, temperature=0.0,
-                                     ignore_eos=True,
-                                     extra_args={"nnsight_edits": [EDIT] if i < hooked else []})
-                      for i in range(batch)]
-            model.vllm_entrypoint.generate(prompts, params, use_tqdm=False)
-
-        result["tpot_ms"][str(fraction)] = tpot_ms(_median_s(lambda: run(n), spec["trials"]),
-                                                   _median_s(lambda: run(1), spec["trials"]), n)
+        programs = tenants(fraction, batch, spec["programs"])
+        loop.run_until_complete(one_pass(programs))                 # warm-up
+        passes = [loop.run_until_complete(one_pass(programs)) for _ in range(spec["trials"])]
+        short = [r for records, _ in passes for r in records if r["tokens"] != n]
+        if short:
+            raise RuntimeError(f"{len(short)} requests were clocked for other than {n} tokens "
+                               f"(first: {short[0]['program']}, {short[0]['tokens']})")
+        result["by_fraction"][str(fraction)] = tenant_summary(passes)
     return result
 
 
@@ -434,7 +654,8 @@ def main(argv=None):
                      json.dumps(spec), "--out", str(args.out / name)]
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": args.gpu}
         else:
-            argv_, env = docker_argv(image, args.gpu, args.out, json.dumps(spec), name), None
+            point_image = config(LENS_CONFIG).tag if spec["engine"] == "vllm-lens" else image
+            argv_, env = docker_argv(point_image, args.gpu, args.out, json.dumps(spec), name), None
         print(f"[eq5] {spec['name']}: {' '.join(argv_) if args.dry_run else 'running'}", flush=True)
         if args.dry_run:
             continue
