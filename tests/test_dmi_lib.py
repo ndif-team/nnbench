@@ -181,19 +181,37 @@ def test_harvest_refuses_tokens_captured_twice(cells):
 
 
 def test_backend_truncates_only_on_discard_after_a_capture_and_times_no_plain_request_in_null_mode():
-    executed = []
-    server = SimpleNamespace(client=lambda: SimpleNamespace(execute=executed.append))
-    model = SimpleNamespace(plan=backend.capture_plan([2], N), server=server, dirty=False)
+    executed, exists = [], [0]
+
+    def execute(query):
+        executed.append(query)
+        return [(exists[0],)] if query.startswith("EXISTS") else None
+
+    server = SimpleNamespace(client=lambda: SimpleNamespace(execute=execute))
+    model = SimpleNamespace(plan=backend.capture_plan([2], N), server=server, dirty=False,
+                            cleanup_tuned=False)
     be = backend.DMILibBackend(plan=model.plan)
     be.discard_exports(model)
     assert executed == []
     model.dirty = True
     be.between_calls(model)             # a call is prepared while another's rows are unread
     assert executed == []
-    be.discard_exports(model)
-    be.discard_exports(model)
-    # SYNC: the dropped parts' space is free before the next call
-    assert executed == ["TRUNCATE TABLE IF EXISTS default.offload SYNC"] and not model.dirty
+    be.discard_exports(model)           # DMI has not created the table: nothing to tune yet
+    truncate = "TRUNCATE TABLE IF EXISTS default.offload"
+    assert executed == ["EXISTS TABLE default.offload", truncate]
+    assert not model.dirty and not model.cleanup_tuned
+    del executed[:]
+    exists[0] = 1
+    for _ in range(2):                  # the settings are lowered once, before the first truncate
+        model.dirty = True
+        be.discard_exports(model)
+        be.discard_exports(model)
+    tune = ("ALTER TABLE default.offload MODIFY SETTING old_parts_lifetime = 1, "
+            "cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+    assert executed == ["EXISTS TABLE default.offload", tune, truncate, truncate]
+    assert not model.dirty and model.cleanup_tuned
+    with pytest.raises(NotImplementedError, match="null mode"):
+        backend.DMILibBackend(plan=None).plain(SimpleNamespace(plan=None), ["a"])
 
 
 def test_clickhouse_data_goes_to_the_named_scratch_then_output_then_shm(tmp_path, monkeypatch):
@@ -208,8 +226,6 @@ def test_clickhouse_data_goes_to_the_named_scratch_then_output_then_shm(tmp_path
     assert backend.clickhouse_scratch() == "/dev/shm"            # a read-only mount
     del writable["/output"]
     assert backend.clickhouse_scratch() == "/dev/shm"            # a host with no /output
-    with pytest.raises(NotImplementedError, match="null mode"):
-        backend.DMILibBackend(plan=None).plain(SimpleNamespace(plan=None), ["a"])
 
 
 def test_export_off_baseline_generates_with_capture_off(cells):

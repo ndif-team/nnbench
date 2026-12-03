@@ -57,8 +57,22 @@ def _takes_automodel(language_model) -> bool:
     return "automodel" in inspect.signature(language_model.__init__).parameters
 
 
+def _last_logits_kw(model) -> dict:
+    """`{"logits_to_keep": 1}` when the wrapped module's forward takes it, else `{}`: the head then
+    projects the last position only, the one `run`, `patch` and `plain` read, where the logits of
+    every position of a large batch do not fit (70B, B=256). Block outputs keep every position."""
+    import inspect
+
+    try:
+        parameters = inspect.signature(model._module.forward).parameters
+    except (AttributeError, TypeError, ValueError):     # no wrapped module, or no readable signature
+        return {}
+    return {"logits_to_keep": 1} if "logits_to_keep" in parameters else {}
+
+
 class HFBackend(Backend):
     name = "hf"
+    _last_logits_kw = staticmethod(_last_logits_kw)
 
     def __init__(self, force_text_causal: bool = False, dtype: str | None = None,
                  attn_implementation: str = "eager", device_map: str | None = None,
@@ -120,7 +134,8 @@ class HFBackend(Backend):
 
         prompts = self.many(prompts, "run")
         with torch.no_grad():
-            with model.trace(prompts):                   # the prompts as one left-padded batch
+            # the prompts as one left-padded batch
+            with model.trace(prompts, **self._last_logits_kw(model)):
                 saved = build(list(range(len(prompts)))).save()
         return saved.detach().cpu() if keep_dtype else saved.detach().float().cpu()
 
@@ -128,11 +143,12 @@ class HFBackend(Backend):
         import torch
 
         clean_prompts, corrupted_prompts = self.paired(clean_prompts, corrupted_prompts, "patch")
+        last = self._last_logits_kw(model)
         with torch.no_grad():
-            with model.trace(clean_prompts):             # trace 1: snapshot the clean activations
+            with model.trace(clean_prompts, **last):     # trace 1: snapshot the clean activations
                 ca = capture().save()
             clean_act = ca.detach()                      # stays where the trace saved it
-            with model.trace(corrupted_prompts):         # trace 2: inject them, observe the batch
+            with model.trace(corrupted_prompts, **last):  # trace 2: inject them, observe the batch
                 res = patch(clean_act).save()
         return res.detach().cpu() if keep_dtype else res.detach().float().cpu()
 
@@ -267,7 +283,8 @@ class HFBackend(Backend):
         inputs = inputs.to(model._module.device)
         with torch.no_grad():
             if new_tokens == 1:
-                out = model._module(**inputs).logits[:, -1, :].argmax(-1, keepdim=True)
+                out = model._module(**inputs, **self._last_logits_kw(model)).logits[:, -1, :].argmax(
+                    -1, keepdim=True)
             else:
                 out = model._module.generate(**inputs, **greedy(new_tokens, len(units)))
         return out.cpu()

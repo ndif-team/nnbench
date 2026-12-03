@@ -298,6 +298,14 @@ def test_the_execution_record_says_whether_the_timed_lock_was_on(tmp_path, fake_
     record = local.run_job("third-party/default", tmp_path / "job", experiment, tmp_path / "output", root=tmp_path)
     assert record["timed_lock"] is locked
     assert json.loads((tmp_path / "output" / "execution.json").read_text())["timed_lock"] is locked
+    # a session of several jobs records it on each of them
+    second = contract.prepare(replace(specimen(), name="tiny-two"), tmp_path / "job-two")
+    items = [(tmp_path / "job", experiment, tmp_path / "session-a"),
+             (tmp_path / "job-two", second, tmp_path / "session-b")]
+    records = local.run_session("third-party/default", items, tmp_path / "session", root=tmp_path)
+    assert [r["timed_lock"] for r in records] == [locked, locked]
+    for _, _, output in items:
+        assert json.loads((output / "execution.json").read_text())["timed_lock"] is locked
 
 
 def test_cancel_cleans_before_propagating(tmp_path, fake_docker):

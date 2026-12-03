@@ -92,12 +92,12 @@ def compare_tensors(ref, got, *, atol: float = 1e-4) -> dict:
         max_abs = max(max_abs, diff.abs().max().item())
     ref_norm = ref_sq ** 0.5
     got_norm = got_sq ** 0.5
-    if ref_norm <= atol and got_norm <= atol:
-        cos_sim = 1.0
+    if max_abs == 0.0 or (ref_norm <= atol and got_norm <= atol):
+        cos_sim = 1.0                    # the same tensor is exactly 1, whatever the norms round to
         rel_l2 = 0.0
     else:
-        # the root of the product: exactly `dot` when the two tensors are the same
-        denom = max((ref_sq * got_sq) ** 0.5, 1e-30)
+        # the product of the norms: the product of the squared sums overflows float64 above 1e154
+        denom = max(ref_norm * got_norm, 1e-30)
         cos_sim = min(1.0, max(-1.0, dot / denom))
         rel_l2 = float(diff_sq ** 0.5 / max(ref_norm, atol))
     return {

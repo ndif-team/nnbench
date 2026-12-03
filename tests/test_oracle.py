@@ -150,6 +150,12 @@ def test_raw_tensor_metrics_are_summed_in_float64_over_chunks(monkeypatch):
     big = torch.randn(3_000_000, generator=torch.Generator().manual_seed(0)) * 40 + 7
     same = compare_tensors(big, big.clone())
     assert same["cosine_sim"] == 1.0 and same["rel_l2"] == 0.0 and same["max_abs"] == 0.0
+    # 1e100 squared and summed is past the root of the float64 range: the norms still multiply
+    huge = torch.tensor([1e100, -2e100, 3e100], dtype=torch.float64)
+    near = compare_tensors(huge, huge * torch.tensor([1.0, 1.0, 1.01], dtype=torch.float64))
+    assert 0.999 < near["cosine_sim"] <= 1.0 and 0 < near["rel_l2"] < 0.01
+    assert abs(compare_tensors(huge, -huge)["cosine_sim"] + 1.0) < 1e-12
+    assert compare_tensors(huge, huge.clone())["cosine_sim"] == 1.0
     monkeypatch.setattr(equivalence, "REDUCE_CHUNK", 1000)       # 9 slices, the last one short
     ref = torch.randn(4, 2001, generator=torch.Generator().manual_seed(1))
     got = ref + 0.01 * torch.randn(4, 2001, generator=torch.Generator().manual_seed(2))

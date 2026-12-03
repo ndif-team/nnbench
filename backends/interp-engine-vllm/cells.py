@@ -371,8 +371,7 @@ def _lens_steered_logits(model, ids, *, layer, direction, alpha, max_tokens):
             raise RuntimeError(f"collected {len(steps)} readout rows, expected {max_tokens}")
         rows.append(steps)
     stacked = torch.stack(rows, dim=1)                                        # [max_tokens, B, d]
-    logits = model.engine.decode_residuals(stacked.reshape(-1, stacked.shape[-1])).float()
-    return logits.reshape(max_tokens, len(ids), -1)
+    return _decode_chunked(stacked, lambda flat: model.engine.decode_residuals(flat).float())
 
 
 def _mean_norm_specs(model, ids, *, layer, direction, alpha):

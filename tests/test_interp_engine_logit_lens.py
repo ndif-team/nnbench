@@ -151,3 +151,34 @@ def test_plain_runs_both_sides_of_a_pair_unit_at_the_llm_class_token_budget(cell
     for chosen in catalog.values():
         assert chosen.options["extra_vllm_kwargs"] == {"enable_prefix_caching": False,
                                                        "max_num_batched_tokens": 16384}, chosen.name
+
+
+def test_lens_steered_check_logits_decode_a_bounded_number_of_prompts_per_unembed(cells,
+                                                                                  monkeypatch):
+    """The check call of a generation under the lens's steer unembeds `max_tokens` rows per
+    prompt: as many whole prompts per `decode_residuals` call as READOUT_ROW_BUDGET holds."""
+    import threading
+
+    max_tokens, last = 3, N_LAYERS - 1
+    monkeypatch.setattr(cells, "READOUT_ROW_BUDGET", 26)     # 8 prompts of 3 steps; the last has 3
+    model, engine = _model()
+    model.steer_lock, model.global_steer_key = threading.Lock(), None
+    ids = [[ord(c) % 11 for c in u] for u in UNITS]
+
+    def forwards(row):                   # the prefix of each forward: the prompt, then each step
+        return [row[:pos + 1] for pos in range(len(row))] + [row + [0] * k
+                                                             for k in range(1, max_tokens)]
+
+    async def capture_generation(row, points, *, max_tokens, temperature):
+        (point,) = points
+        assert point == f"resid_post.{last}"
+        return None, {point: torch.stack([_resid(last, prefix) for prefix in forwards(row)])}
+
+    engine.capture_generation = capture_generation
+    out = cells._lens_steered_logits(model, ids, layer=1, direction=None, alpha=0,
+                                     max_tokens=max_tokens)
+    rows = torch.stack([torch.stack([_resid(last, prefix) for prefix in forwards(row)[-max_tokens:]])
+                        for row in ids], dim=1)                      # [max_tokens, B, d]
+    assert out.dtype == torch.float32 and out.shape == (max_tokens, len(UNITS), VOCAB)
+    assert torch.equal(out, (rows @ W).to(torch.bfloat16).float())
+    assert engine.decoded == [8 * max_tokens] * 2 + [3 * max_tokens]

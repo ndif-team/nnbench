@@ -232,3 +232,39 @@ def test_hf_calibration_runs_in_chunks_and_keeps_the_prompt_order():
     lengths = torch.tensor([float(len(p)) for p in prompts])
     expected = monitor.split_threshold(lengths * probe_vector(D)[0], 0.5)
     assert monitor.per_model(monitor._THRESHOLDS, be, model)[key] == expected
+
+
+class _Readout:
+    weight = torch.eye(D)
+
+    def __call__(self, x):
+        return x @ self.weight.T
+
+
+def test_hf_lens_calibration_runs_in_chunks_and_the_engine_takes_every_prompt_at_once():
+    from isb.methodologies import conditional_gen_monitor as monitor
+    from isb.methodologies.registry import CELLS
+    from isb.profiles import ModelProfile
+
+    profile = ModelProfile("probe", "body.stages", "body.out_norm", head_path="readout",
+                           residual_denotation={"hf": "plain", "vllm": "fused"})
+    n = 2 * monitor.HF_CALIBRATION_BATCH + 8
+    prompts, _ = load_data(DataRef("counterfact", n))
+    kw = dict(probe_layer=0, layer=2, new_tokens=2, alpha=1.0, trigger_rate=0.5,
+              calibrate_on=f"counterfact:{n}")
+
+    be, model = _FakeHF(), _Model()
+    model.readout = _Readout()                                   # the lens calls the head
+    CELLS[("conditional_gen_monitor", "*", "hf")](be, model, profile, prompts[:1],
+                                                  condition="lens", **kw)
+    assert [len(batch) for batch in be.batches[:-1]] == [16, 16, 8]
+    assert [p for batch in be.batches[:-1] for p in batch] == list(prompts)
+
+    # the engine batches its own requests: one calibration decode holds every prompt
+    be, model = _FakeHF(), _Model()
+    monitor._monitor_cell(be, model, profile, prompts[:1], target=" Rome", monitor=True,
+                          condition="probe", bound="bounded", residual="plain", check=False,
+                          direction=torch.eye(D)[1], engine=True, copies={}, head=None,
+                          site="engine", **kw)
+    assert [len(batch) for batch in be.batches] == [n, 1]
+    assert be.batches[0] == list(prompts)

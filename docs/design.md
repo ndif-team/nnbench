@@ -1331,7 +1331,10 @@ cell takes `units: list[Unit]`, a unit being a prompt, a (clean, corrupted) pair
 triple, and hands a primitive the whole list of one call; B=1 is a one-element list. The backend
 runs the list as its engine documents: HF pads the units into one left-padded batch, the sync vLLM
 engine runs one `tracer.invoke` per unit inside one trace, the async engine one request per unit
-gathered together. `run`
+gathered together. HF's `run`, `patch` and one-token `plain` pass `logits_to_keep=1` when the
+wrapped module's forward takes it, so the head projects the last position only, the one they read
+(the logits of every position of a 70B batch of 256 do not fit); block outputs keep every position.
+`run`
 and `generate` take a nonempty list (`Backend.many()`); `patch`, `generate_patch`, `attribute`,
 `train_patch` and `vjp_batch` take one list per side of equal length (`Backend.paired()`); every
 backend and the test spy raise `FormError` on a bare prompt, an empty list or unequal sides, so a
@@ -1582,7 +1585,10 @@ Its data directory is made under `ISB_DMI_SCRATCH` when set, else under the job'
 (the run directory's disk), else under `/dev/shm`, and is removed when the server stops. The timed call ends once every request's rows have landed in
 ClickHouse, where DMI leaves them for a user, and returns an `Exported` result; the select and
 decode run when the harness reads it back, and `discard_exports` truncates the table after that
-(`TRUNCATE ... SYNC`, which frees the dropped parts at once).
+(`TRUNCATE TABLE`). A local MergeTree keeps truncated parts on disk for `old_parts_lifetime`, 480 s
+by default, and `SYNC` on the truncate does not shorten that (ClickHouse 25.12.11.4), so the first
+discard lowers the table's `old_parts_lifetime` and `cleanup_delay_period` to 1 s
+(`ALTER TABLE ... MODIFY SETTING`); the truncated parts then leave the disk within a second or two.
 Its TP config turns off vLLM's FlashInfer allreduce + RMSNorm fusion
 (`compilation_config.pass_config.fuse_allreduce_rms: false`): DMI enables an unsharded hook on TP
 rank 0 only, so with the fusion on, the ranks compile different collectives for the hooked layer and

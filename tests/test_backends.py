@@ -87,6 +87,52 @@ def test_text_causal_load_passes_automodel_only_to_an_nnsight_that_takes_it(monk
     assert "automodel" not in seen["kwargs"] and seen["kwargs"]["device_map"] == "cpu"
 
 
+def test_hf_keeps_only_the_last_positions_logits_when_the_forward_takes_logits_to_keep():
+    # run, patch and plain read the last position's logits only; a forward without the parameter
+    # (GPT-2) is called as before
+    import contextlib
+    import types
+
+    import torch
+
+    from isb.backends.hf import HFBackend, _last_logits_kw
+
+    class Tokens(dict):
+        def to(self, device):
+            return self
+
+    def model(forward):
+        seen = []
+
+        @contextlib.contextmanager
+        def trace(prompts, **kwargs):
+            seen.append(kwargs)
+            yield
+
+        def call(**kwargs):
+            seen.append({k: v for k, v in kwargs.items() if k != "input_ids"})
+            return types.SimpleNamespace(logits=torch.zeros(2, 1, 5))
+
+        module = type("Module", (), {"forward": staticmethod(forward), "device": "cpu",
+                                     "__call__": lambda self, **kw: call(**kw)})()
+        tokenizer = lambda prompts, **kw: Tokens(input_ids=torch.zeros(2, 3))   # noqa: E731
+        return types.SimpleNamespace(_module=module, trace=trace, tokenizer=tokenizer), seen
+
+    def keeping(input_ids=None, logits_to_keep=0, **kwargs): ...
+    def plain(input_ids=None, attention_mask=None): ...
+    saved = types.SimpleNamespace(save=lambda: torch.zeros(2, 5))
+    be = HFBackend()
+    for forward, expected in ((keeping, {"logits_to_keep": 1}), (plain, {})):
+        fake, seen = model(forward)
+        assert _last_logits_kw(fake) == expected
+        be.run(fake, ["a", "b"], lambda rows: saved)
+        be.patch(fake, ["a", "b"], ["c", "d"], lambda: saved, lambda clean: saved)
+        assert be.plain(fake, ["a", "b"]).shape == (2, 1)
+        assert seen == [expected] * 4                  # run, patch's two traces, plain's call
+    assert _last_logits_kw(types.SimpleNamespace()) == {}                  # no wrapped module
+    assert _last_logits_kw(types.SimpleNamespace(_module=types.SimpleNamespace(forward=7))) == {}
+
+
 def _run_all():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

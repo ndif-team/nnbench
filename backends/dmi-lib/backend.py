@@ -125,6 +125,7 @@ class DMIModel:
     reader: object | None      # CHClickhouseDriverReadOnly
     capturing: bool
     dirty: bool = False        # rows were captured since the table was last emptied
+    cleanup_tuned: bool = False    # the table's part-cleanup settings were lowered (discard_exports)
 
 
 class DMILibBackend(Backend):
@@ -202,11 +203,19 @@ class DMILibBackend(Backend):
     def discard_exports(self, model) -> None:
         """Drop the captured rows once the harness has read back the ones it keeps: a user keeps
         captured data, so the removal is the benchmark's and stays out of the timed calls. Only
-        after a call that captured. SYNC frees the dropped parts' space before the next call;
-        without it ClickHouse keeps them for 480 s."""
-        if model.server is not None and model.dirty:
-            model.server.client().execute(f"TRUNCATE TABLE IF EXISTS {DATABASE}.{TABLE} SYNC")
-            model.dirty = False
+        after a call that captured. A local MergeTree keeps truncated parts on disk for
+        `old_parts_lifetime` (480 s by default; TRUNCATE's SYNC does not shorten it, ClickHouse
+        25.12), so the table's cleanup settings are lowered once, after DMI has created it; the
+        parts then leave within a second or two."""
+        if model.server is None or not model.dirty:
+            return
+        client = model.server.client()
+        if not model.cleanup_tuned and client.execute(f"EXISTS TABLE {DATABASE}.{TABLE}")[0][0]:
+            client.execute(f"ALTER TABLE {DATABASE}.{TABLE} MODIFY SETTING old_parts_lifetime = 1, "
+                           "cleanup_delay_period = 1, cleanup_delay_period_random_add = 0")
+            model.cleanup_tuned = True
+        client.execute(f"TRUNCATE TABLE IF EXISTS {DATABASE}.{TABLE}")
+        model.dirty = False
 
     def teardown(self, model) -> None:
         try:
