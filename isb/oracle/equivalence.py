@@ -38,7 +38,7 @@ def compare(ref, got) -> dict:
 
     rt = r.argmax(-1).flatten()
     gt = g.argmax(-1).flatten()
-    top1 = (rt == gt).float().mean().item()
+    top1 = (rt == gt).double().mean().item()
     pr = r.softmax(-1)
     pg = g.softmax(-1)
     tv = (0.5 * (pr - pg).abs().sum(-1)).mean().item()  # mean total variation in [0,1]

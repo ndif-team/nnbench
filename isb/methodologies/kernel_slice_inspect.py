@@ -37,8 +37,12 @@ from __future__ import annotations
 
 import torch
 
+from ..oracle.checks import check_of, tensor_check
 from .readout import next_token
 from .registry import Unsupported, cell
+
+check_of("recurrent_state_slice")(tensor_check)
+check_of("moe_expert_slice")(tensor_check)
 
 INTERIOR_STATE = ("the chunked Gated DeltaNet kernel updates the recurrent state once per chunk "
                   "(transformers torch_chunk_gated_delta_rule: `last_recurrent_state = "
