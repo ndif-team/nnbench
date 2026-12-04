@@ -239,3 +239,50 @@ def _run_all():
 
 if __name__ == "__main__":
     _run_all()
+
+
+def _aux_run(tmp_path, monkeypatch, backend_name):
+    """One timed run under ISB_SKIP_AUX=1 on a backend of that name: (meta, plain request count)."""
+    plain_calls = []
+
+    class Named(_FakeBackend):
+        name = backend_name
+
+        def plain(self, model, units, new_tokens=1):
+            plain_calls.append(len(units))
+
+    monkeypatch.setenv("ISB_SKIP_AUX", "1")
+    monkeypatch.setattr(execute_mod, "get_cell", _checked_cells([]))
+    monkeypatch.setattr(execute_mod, "make_backend", lambda run, spec: Named())
+    monkeypatch.setattr(execute_mod, "resolve_provenance", lambda run: {
+        "client": {}, "deployment": {"kind": "local"},
+        "engine": {"kind": run.engine.kind, "mode": run.engine.mode, "params": {}},
+        "host": {"hostname": "testbox", "gpus": []}})
+    from isb.oracle import checks
+    from isb.runfile import load_run
+    monkeypatch.setattr(checks, "TIMED", {"m": lambda timed, checked: (True, {})})
+    execute_run(_spec(), RunConfig(engine=EngineConfig("transformers")), str(tmp_path), "run")
+    return load_run(str(tmp_path), "run")[0], plain_calls
+
+
+def test_skip_aux_leaves_out_the_floors_and_keeps_timing_and_checks(tmp_path, monkeypatch):
+    out, plain_calls = _aux_run(tmp_path, monkeypatch, "decoder_stack_engine")
+    meta = out[("__meta__",)]
+    assert not plain_calls
+    assert not any(key[0] in ("__baseline__", "__vanilla__") for key in meta)
+    expected = torch.cat([_onehot(0), _onehot(1)])
+    for regime in ("interactive", "batched"):
+        row = meta[(regime, "t")]
+        assert row["error"] is None and row["median_latency_ms"] is not None
+        assert row["overhead_vs_baseline"] is None and row["overhead_vs_vanilla"] is None
+        assert row["timed_check"] is not None
+        assert torch.equal(out[(regime, "t")], expected)        # the check calls still ran
+
+
+def test_skip_aux_never_skips_the_plain_request_of_plain_vllm(tmp_path, monkeypatch):
+    out, plain_calls = _aux_run(tmp_path, monkeypatch, "vllm_plain")
+    meta = out[("__meta__",)]
+    assert plain_calls
+    for regime in ("interactive", "batched"):
+        assert meta[("__vanilla__", regime)]["median_latency_ms"] is not None
+        assert ("__baseline__", regime) in meta

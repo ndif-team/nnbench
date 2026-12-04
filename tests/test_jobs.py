@@ -644,3 +644,49 @@ def test_the_ranks_of_one_job_wait_for_the_timed_lock_and_hold_it_until_all_fini
     blocks = [events.get(timeout=5) for _ in range(4)]
     for entered, left in blocks:
         assert all(left <= start or entered >= end for start, end in held)
+
+
+@pytest.mark.parametrize("value, on", [("1", True), ("true", False), (None, False)])
+def test_skip_aux_reaches_the_job_and_its_execution_record(tmp_path, fake_docker, monkeypatch, value, on):
+    experiment, _, _ = fake_docker
+    if value is None:
+        monkeypatch.delenv("ISB_SKIP_AUX", raising=False)
+    else:
+        monkeypatch.setenv("ISB_SKIP_AUX", value)
+    env = local.environment("third-party/default", tmp_path / "j", tmp_path / "o", "0", root=tmp_path)
+    assert env["ISB_SKIP_AUX"] == ("1" if on else "")
+    record = local.run_job("third-party/default", tmp_path / "job", experiment, tmp_path / "output", root=tmp_path)
+    assert record["skip_aux"] is on
+    assert json.loads((tmp_path / "output" / "execution.json").read_text())["skip_aux"] is on
+    second = contract.prepare(replace(specimen(), name="tiny-two"), tmp_path / "job-two")
+    items = [(tmp_path / "job", experiment, tmp_path / "session-a"),
+             (tmp_path / "job-two", second, tmp_path / "session-b")]
+    records = local.run_session("third-party/default", items, tmp_path / "session", root=tmp_path)
+    assert [r["skip_aux"] for r in records] == [on, on]
+
+
+def test_every_compose_file_forwards_skip_aux():
+    files = sorted((local.ROOT / "backends").glob("*/compose.yml"))
+    assert files
+    for path in files:
+        assert "ISB_SKIP_AUX: ${ISB_SKIP_AUX:-}" in path.read_text(), path
+
+
+def test_cli_passes_overrides_every_load_pattern_and_changes_the_experiment_id(tmp_path):
+    base = ["run", "--suite", "nnsight-load-concurrent", "--backends", "nnsight-hf/default"]
+    assert parser().parse_args(base).passes is None and not parser().parse_args(base).skip_aux
+    with pytest.raises(SystemExit):
+        parser().parse_args([*base, "--passes", "0"])
+    _, default_entries, _ = _recipe(parser().parse_args(base))
+    _, entries, _ = _recipe(parser().parse_args([*base, "--passes", "1", "--skip-aux"]))
+    assert [load.passes for e in entries for load in e.loads] == [1] * sum(len(e.loads) for e in entries)
+    assert [replace(e, loads=()) for e in entries] == [replace(e, loads=()) for e in default_entries]
+    for e, d in zip(entries, default_entries):                    # only the pass count moved
+        assert [replace(load, passes=d_load.passes) for load, d_load in zip(e.loads, d.loads)] == list(d.loads)
+    spec, default = cases(entries)[0][0], cases(default_entries)[0][0]
+    assert [r.name for r in spec.regimes] == [r.name for r in default.regimes]
+    assert {r.passes for r in spec.regimes if r.kind == "concurrent"} == {1}
+    one = contract.prepare(spec, tmp_path / "one")
+    three = contract.prepare(default, tmp_path / "three")
+    assert {r["passes"] for r in one["spec"]["regimes"] if r["kind"] == "concurrent"} == {1}
+    assert one["id"] != three["id"]

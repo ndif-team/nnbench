@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import os
 import traceback
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -355,9 +356,12 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
     regime; then the untimed calls: the per-unit reference stack a multi-unit call is scored
     against, each case's check calls and the effect check for the single-unit regimes. A check run
     makes the untimed calls only. Every cell error is isolated and recorded beside any timing it follows; a timed case whose
-    system cannot produce the check output (`Unsupported` from a check call) stays a timed row."""
+    system cannot produce the check output (`Unsupported` from a check call) stays a timed row.
+    ISB_SKIP_AUX=1 leaves out the baseline cell and the plain request on every backend but plain
+    vLLM, whose plain request is its measurement; the rows then carry no ratio over either."""
     name = regime.name
     timed = spec.n_trials > 0
+    floors = timed and not (os.environ.get("ISB_SKIP_AUX") == "1" and be.name != "vllm_plain")
 
     def bound(params, record):
         call = _bind_case(spec, iface, _task_params(regime, params), record)
@@ -367,7 +371,7 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
     timed_cases = []
     # the timed calls hold the host's timed-run lock; the untimed calls below run outside it
     with timed_lock() if timed else contextlib.nullcontext():
-        if timed:
+        if floors:
             baseline = meta[("__baseline__", name)] = {}
             try:
                 _, prepare = bound(spec.baseline.params, baseline)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import subprocess
 import sys
@@ -66,6 +67,9 @@ def _recipe(args):
         entries = [replace(e, data=args.data or e.data,
                            regimes=tuple(args.regimes) if args.regimes else e.regimes,
                            loads=loads or e.loads) for e in entries]
+    if args.passes:
+        entries = [replace(e, loads=tuple(replace(load, passes=args.passes) for load in e.loads))
+                   for e in entries]
     return args.suite, entries, settings
 
 
@@ -121,6 +125,14 @@ def parser():
                      help="a check run: only the correctness checks' untimed calls, with no "
                           "timed trials, baseline or plain requests (a concurrent or open-loop "
                           "check pass keeps the pattern's warm-up request)")
+    run.add_argument("--skip-aux", action="store_true",
+                     help="leave out the baseline-cell and plain-request timed sweeps on every "
+                          "backend but plain vLLM (same as ISB_SKIP_AUX=1): rows keep their timing "
+                          "and checks and carry no overhead_vs_baseline / overhead_vs_vanilla")
+    run.add_argument("--passes", type=_positive,
+                     help="timed passes of every load pattern, in place of the suite's (after the "
+                          "one warm-up pass); recorded in each regime, so the experiment id differs "
+                          "from a run at another pass count")
     run.add_argument("--no-share-engine", action="store_true",
                      help="boot a fresh container and model load for every (experiment, backend) "
                           "job instead of sharing one loaded engine across compatible experiments")
@@ -155,6 +167,9 @@ def _run(args):
         for spec in specs:
             spec.warmup = spec.n_trials = 0
     launcher = args.launcher or default_launcher()
+    if args.skip_aux:
+        os.environ["ISB_SKIP_AUX"] = "1"          # environment() hands it to every job
+    skip_aux = os.environ.get("ISB_SKIP_AUX") == "1"
     for name in args.backends:
         env = environment(name, args.out, args.out, args.gpu)
         if launcher == "apptainer":
@@ -169,7 +184,7 @@ def _run(args):
     plan = {"version": PLAN_VERSION, "suite": suite, "backends": args.backends,
             "reference": args.reference, "comparison": args.comparison,
             "realizations": settings["realizations"], "labels": args.labels,
-            "gpu": args.gpu, "launcher": launcher,
+            "gpu": args.gpu, "launcher": launcher, "skip_aux": skip_aux, "passes": args.passes,
             "experiments": [], "cases": [spec.name for spec in specs], "not_applicable": skipped,
             "status": "preparing"}
     for row in skipped:

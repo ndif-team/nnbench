@@ -126,6 +126,7 @@ writes `/output`. The host supplies these environment variables for Compose inte
 | `ISB_ENGINE_OPTIONS` | The config's options as JSON, handed to `create_backend` |
 | `ISB_GPUS` | Comma-separated host GPU indices the job reserves |
 | `ISB_RANKS` | Processes per job (`torchrun` ranks when above 1) |
+| `ISB_SKIP_AUX` | `1` leaves out the baseline-cell and plain-request timed sweeps on every backend but plain vLLM (`bench.py run --skip-aux`) |
 | `ISB_UID`, `ISB_GID` | Invoking user, for output ownership |
 | `ISB_CPUSET_CPUS` | The CPUs the container is confined to (`cpuset:`), from the NUMA node of the job's GPUs (`isb/jobs/local.py`, `numa_placement`); empty for none. Set it yourself, even to empty, to override |
 | `ISB_CPUSET_MEMS` | The memory nodes of those CPUs, forwarded to the worker as a record. Compose has no memory-node key, so memory follows the CPUs by the kernel's local allocation |

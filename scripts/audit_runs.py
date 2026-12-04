@@ -43,8 +43,10 @@ def audit_run_dir(run_dir: Path) -> tuple[list[str], list[str], dict]:
     if not exec_files:
         errors.append(f"{run_dir.name}: no execution.json files found")
 
+    skip_aux = False   # the run left out the baseline and plain-request sweeps (ISB_SKIP_AUX=1)
     for ef in exec_files:
         ex = json.loads(ef.read_text())
+        skip_aux |= bool(ex.get("skip_aux"))
         rel = ef.relative_to(run_dir)
         if ex.get("status") != "completed" or ex.get("exit_code") != 0:
             errors.append(f"{rel}: status={ex.get('status')!r}, exit_code={ex.get('exit_code')}")
@@ -115,7 +117,7 @@ def audit_run_dir(run_dir: Path) -> tuple[list[str], list[str], dict]:
             # Check overhead_vs_vanilla and overhead_vs_plain_vllm on timed vLLM rows; a
             # saturated open-loop row has none by design
             if med and not cell.get("saturated") and not backend.startswith(("nnsight-hf/", "vllm-plain/")):
-                if cell.get("overhead_vs_vanilla") is None:
+                if cell.get("overhead_vs_vanilla") is None and not skip_aux:
                     warnings.append(f"{loc} -> timed vLLM row missing overhead_vs_vanilla")
                 # no floor matched; a matched floor that saturated leaves the ratio None by design.
                 # Breakable CUDA-graph configs without torch.compile (opt/taps, static) record

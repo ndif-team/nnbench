@@ -27,6 +27,7 @@ services:
       ISB_BACKEND: ${ISB_BACKEND:-nnsight-hf/default}
       ISB_ENGINE_OPTIONS: ${ISB_ENGINE_OPTIONS}
       ISB_RANKS: ${ISB_RANKS:-1}
+      ISB_SKIP_AUX: ${ISB_SKIP_AUX:-}
     volumes:
       - ../..:/workspace:ro
       - ${ISB_TIMED_LOCK:-/dev/null}:/run/isb-timed.lock

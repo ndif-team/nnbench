@@ -129,7 +129,8 @@ def environment(name, job, output, gpu, root=ROOT):
     """The job's Compose environment: the config's image, options, GPUs and ranks
     (backends/README.md), the CPUs its GPUs' NUMA placement confines it to (`numa_placement`;
     an ISB_CPUSET_CPUS already in the environment, even empty, is kept), and, when ISB_TIMED_LOCK
-    names a host lock file, that file for the container to mount."""
+    names a host lock file, that file for the container to mount. ISB_SKIP_AUX reaches the
+    container as "1" or empty: only "1" turns the baseline and plain-request sweeps off."""
     chosen = config(name, root)
     gpus = gpu_list(gpu, chosen.gpus)
     env = {**os.environ, "ISB_BACKEND": chosen.name, "ISB_IMAGE": chosen.tag,
@@ -137,6 +138,7 @@ def environment(name, job, output, gpu, root=ROOT):
            "ISB_GPUS": ",".join(gpus), "ISB_RANKS": str(chosen.ranks),
            "ISB_JOB_DIR": str(job.resolve()), "ISB_OUTPUT_DIR": str(output.resolve()),
            "ISB_UID": str(os.getuid()), "ISB_GID": str(os.getgid())}
+    env["ISB_SKIP_AUX"] = "1" if env.get("ISB_SKIP_AUX") == "1" else ""
     if "ISB_CPUSET_CPUS" not in env:
         env["ISB_CPUSET_CPUS"], env["ISB_CPUSET_MEMS"] = numa_placement(gpus)
     if env.get("ISB_TIMED_LOCK"):
@@ -268,6 +270,7 @@ def run_job(name, job, experiment, output, *, gpu="0", timeout=1800, root=ROOT, 
     record = {"backend": name, "experiment_id": experiment["id"], "project": project,
               "launcher": launcher, "status": "running", "source": source_identity(root),
               "timed_lock": bool(env.get("ISB_TIMED_LOCK_PATH")),
+              "skip_aux": env["ISB_SKIP_AUX"] == "1",
               "cpuset": {"cpus": env["ISB_CPUSET_CPUS"], "mems": env.get("ISB_CPUSET_MEMS", "")}}
     write_json(output / "execution.json", record)
     print(f"[run] {name} / {experiment['spec']['name']} → {output}", flush=True)
@@ -380,6 +383,7 @@ def run_session(name, items, session_dir, *, gpu="0", timeout=1800, root=ROOT, l
         rec = {"backend": name, "experiment_id": experiment["id"], "project": project,
                "session_size": len(items), "launcher": launcher, "status": "running",
                "source": initial_source, "timed_lock": bool(env.get("ISB_TIMED_LOCK_PATH")),
+               "skip_aux": env["ISB_SKIP_AUX"] == "1",
                "cpuset": {"cpus": env["ISB_CPUSET_CPUS"], "mems": env.get("ISB_CPUSET_MEMS", "")}}
         write_json(output / "execution.json", rec)
         records.append(rec)

@@ -32,6 +32,7 @@ services:
       ISB_BACKEND: ${ISB_BACKEND:-dmi-lib/1-2-0}
       ISB_ENGINE_OPTIONS: ${ISB_ENGINE_OPTIONS}
       ISB_RANKS: ${ISB_RANKS:-1}
+      ISB_SKIP_AUX: ${ISB_SKIP_AUX:-}
       ISB_WORKER_MEMORY: ${ISB_WORKER_MEMORY:-0}
     volumes:
       - ../..:/workspace:ro
