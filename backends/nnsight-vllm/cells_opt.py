@@ -97,6 +97,7 @@ def logit_lens(be, model, units, *, layers="all", check=False):
                 for s in range(0, len(h_rows), LENS_CHUNK):
                     logits = model.logits_processor(head, norm(torch.cat(h_rows[s:s + LENS_CHUNK])))
                     chunks.append(logits.cpu() if check else logits.argmax(-1, keepdim=True).cpu())
+                    del logits
                 lens = torch.cat(chunks).save()                     # [n_layers, vocab] or [n_layers, 1]
         elif attach:
             sum_last = be.ensure_attached(model, ("sum_last",), SumLast, rows="token")
@@ -370,14 +371,18 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
         unit = checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
         blocks = [model.model.layers[i] for i in idx]
         if be.vectorized:
+            unit = unit.to(model.lm_head.weight.dtype)               # one cast, outside the edit
             with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
                 if check:
                     rows = nnsight.save([])
                 for _ in tracer.all():                                # prefill and every decode step
                     if alpha != 0:
+                        direction = None                              # bound per step: one copy to the device
                         for block in blocks:
                             out = block.output
-                            direction = unit.to(device=out[0].device, dtype=out[0].dtype)
+                            # `.to` returns its input when device and dtype already match
+                            direction = (unit if direction is None else direction).to(
+                                device=out[0].device, dtype=out[0].dtype)
                             stream = out[0] + out[1]
                             if scale_by == "mean_norm":
                                 scale = stream.norm(dim=-1).mean()    # over this request's rows
@@ -512,8 +517,9 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
                         direction = unit.to(device=o[0].device, dtype=o[0].dtype)
                         stream = o[0][-1:] + o[1][-1:]
                         delta = (alpha * stream.norm(dim=-1, keepdim=True)) * direction
-                        o[0][-1:] += torch.where(score > tau, delta, torch.zeros_like(delta))
-                        (o[0][-1:] + o[1][-1:]).cpu()                  # the monitor's log
+                        applied = torch.where(score > tau, delta, torch.zeros_like(delta))
+                        o[0][-1:] += applied
+                        (stream + applied).cpu()                      # the monitor's log
                     if check:
                         rows.append(model.logits[-1:].cpu())
         elif attach and monitor:

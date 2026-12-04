@@ -274,11 +274,15 @@ def _install_steer(model, layers, vector, *, vectorized=True):
     (`model.edit(vectorized=True)`), which keeps no state between steps, so the block moves the
     vector onto the stream where it adds it."""
     targets = [model.model.layers[i] for i in layers]
+    vector = vector.to(model.lm_head.weight.dtype)          # one cast, outside the edit
     with model.edit(name=EDIT, vectorized=vectorized) as (tracer, edit):
         for _ in tracer.all():
+            moved = None                                    # bound per step: one copy to the device
             for block in targets:
                 out = block.output
-                out[0].add_(vector.to(device=out[0].device, dtype=out[0].dtype))
+                # `.to` returns its input when device and dtype already match
+                moved = (vector if moved is None else moved).to(device=out[0].device, dtype=out[0].dtype)
+                out[0].add_(moved)
     return edit
 
 
