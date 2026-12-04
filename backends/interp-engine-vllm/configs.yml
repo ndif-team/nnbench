@@ -5,6 +5,8 @@
 # weights over the ranks). `max_num_batched_tokens: 16384` is what vLLM's `LLM` class sets for the
 # other systems; interp-engine's AsyncLLM would run at 2048 without it, and its
 # `fit_max_num_batched_tokens` lowers the value when the static buffers need the memory.
+# `max_num_seqs: 1024` is likewise the `LLM` class's value; AsyncLLM would run at 128 and split a
+# batch of 256 generating requests into two waves.
 images:
   default: {}
   1-14-3: {INTERP_ENGINE_VERSION: 1.14.3}
@@ -13,7 +15,7 @@ configs:
     image: default
     options: &base {dtype: bfloat16, gpu_memory_utilization: 0.85,
                     extra_vllm_kwargs: {enable_prefix_caching: false,
-                                        max_num_batched_tokens: 16384}}
+                                        max_num_batched_tokens: 16384, max_num_seqs: 1024}}
   static:
     image: default
     options: {<<: *base, backend: vllm-static}

@@ -103,7 +103,8 @@ def test_lens_condition_reads_the_target_tokens_logit():
 
 
 def test_probe_is_one_unit_vector_on_every_call():
-    assert torch.equal(probe_vector(16), probe_vector(16))
+    assert probe_vector(16) is probe_vector(16)              # one tensor, so `moved` keeps one copy
+    assert torch.equal(probe_vector(16), probe_vector.__wrapped__(16))
     assert torch.isclose(probe_vector(16).norm(), torch.tensor(1.0))
 
 

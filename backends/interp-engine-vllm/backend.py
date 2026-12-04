@@ -117,6 +117,11 @@ class InterpEngineBackend(Backend):
         model.engine.shutdown()
 
 
+#: A static engine with at least this many read taps runs at `STATIC_CAPPED_TOKENS` batched tokens.
+STATIC_SITES_CAPPED = 64
+STATIC_CAPPED_TOKENS = 2048
+
+
 def create_backend(spec):
     from isb.jobs.session import spec_static_points, spec_static_writes
 
@@ -127,8 +132,18 @@ def create_backend(spec):
         # not baked into every CUDA graph replay.
         params["static_points"] = spec_static_points(spec)
         params.setdefault("static_writes", spec_static_writes(spec))
+    points = params.get("static_points", "auto")
+    sites = len(points) if isinstance(points, (list, tuple)) else spec.n_layers   # "auto": every layer
+    if params.get("backend") == "vllm-static" and sites >= STATIC_SITES_CAPPED:
+        # A static read tap is a per-token buffer of max_num_batched_tokens rows on every rank.
+        # At 80 taps of width 8192, 16384 rows are 20 GiB per rank, which interp-engine's own fit
+        # approves and the capture then runs out of memory inside a collective; 2048 rows are 2.5 GiB.
+        extra = dict(params.get("extra_vllm_kwargs") or {})
+        extra["max_num_batched_tokens"] = min(int(extra.get("max_num_batched_tokens", 16384)),
+                                              STATIC_CAPPED_TOKENS)
+        params["extra_vllm_kwargs"] = extra
     backend = InterpEngineBackend(**params)
-    run = RunConfig(EngineConfig("vllm", mode="interp-engine", params={
+    run =RunConfig(EngineConfig("vllm", mode="interp-engine", params={
         **params, "enforce_eager": backend.backend == "vllm",
         # load_model's `num_gpus` is vLLM's tensor_parallel_size (load.py), default 1
         "tensor_parallel_size": int(params.get("num_gpus", 1)),

@@ -25,6 +25,7 @@ The threshold is calibrated once per loaded engine from one unsteered monitored 
 them lie above it (`split_threshold`). Rates 0 and 1 need no calibration."""
 from __future__ import annotations
 
+import functools
 import math
 import weakref
 
@@ -48,8 +49,10 @@ HF_CALIBRATION_BATCH = 16       # prompts per HF calibration decode
 _THRESHOLDS = weakref.WeakKeyDictionary()
 
 
+@functools.lru_cache(maxsize=16)
 def probe_vector(d, seed=0):
-    """The linear probe: a unit vector `[d]` in fp32 on the CPU, the same on every system."""
+    """The linear probe: a unit vector `[d]` in fp32 on the CPU, the same on every system. One
+    shared tensor per `(d, seed)`, which `moved` keys its device copies on; callers do not write it."""
     v = torch.randn(d, generator=torch.Generator().manual_seed(seed))
     return v / v.norm()
 

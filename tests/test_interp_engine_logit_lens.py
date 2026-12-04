@@ -150,7 +150,30 @@ def test_plain_runs_both_sides_of_a_pair_unit_at_the_llm_class_token_budget(cell
     assert catalog
     for chosen in catalog.values():
         assert chosen.options["extra_vllm_kwargs"] == {"enable_prefix_caching": False,
-                                                       "max_num_batched_tokens": 16384}, chosen.name
+                                                       "max_num_batched_tokens": 16384,
+                                                       "max_num_seqs": 1024}, chosen.name
+
+
+@pytest.mark.parametrize("options, n_layers, tokens", [
+    ({}, 80, 16384),                                                          # eager, 70B
+    ({"backend": "vllm-static"}, 32, 16384),                                  # every layer of 8B
+    ({"backend": "vllm-static", "static_points": [f"resid_post.{i}" for i in range(4)]}, 80, 16384),
+    ({"backend": "vllm-static", "static_points": [f"resid_post.{i}" for i in range(80)]}, 80, 2048),
+    ({"backend": "vllm-static"}, 80, 2048),                                   # every layer of 70B
+    ({"backend": "vllm-static", "static_points": "auto"}, 126, 2048),         # every layer of 405B
+])
+def test_a_static_engine_with_64_or_more_read_taps_runs_at_2048_batched_tokens(
+        cells, monkeypatch, options, n_layers, tokens):
+    import json
+
+    backend = importlib.import_module("backends.interp-engine-vllm.backend")
+    configured = {"enable_prefix_caching": False, "max_num_batched_tokens": 16384,
+                  "max_num_seqs": 1024}
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", json.dumps({**options, "extra_vllm_kwargs": configured}))
+    built, run = backend.create_backend(SimpleNamespace(vllm_kwargs={}, n_layers=n_layers))
+    extra = built.engine_options["extra_vllm_kwargs"]
+    assert extra == {**configured, "max_num_batched_tokens": tokens}
+    assert run.engine.params["extra_vllm_kwargs"] == extra
 
 
 def test_lens_steered_check_logits_decode_a_bounded_number_of_prompts_per_unembed(cells,
