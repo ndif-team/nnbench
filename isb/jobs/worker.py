@@ -191,6 +191,15 @@ def _publish_one(spec, experiment, identity, backend, run, base_provenance, outp
             auxiliary_calls = [{"key": list(key), "record": info}
                                for key, info in metadata.items()
                                if key not in requested and key not in alternatives]
+            # A plain-vLLM job exists for its `__vanilla__` records, the floor every other system's
+            # rows are divided by: one that raised (a dead engine) fails the job. A plain job is one
+            # whose provenance declares engine mode "plain", as the scorer reads it.
+            if provenance.get("engine", {}).get("mode") == "plain":
+                failed = [f"{key[1]}: {info['error']}" for key, info in metadata.items()
+                          if key[0] == "__vanilla__" and info.get("error")]
+                if failed:
+                    raise RuntimeError("the plain request failed, so this job holds no floor "
+                                       "(" + "; ".join(failed) + ")")
             outputs[("__meta__",)] = metadata
             torch.save(artifact, partial / "result.pt")
             os.replace(partial / "result.pt", output / "result.pt")

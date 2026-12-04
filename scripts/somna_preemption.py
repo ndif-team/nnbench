@@ -138,8 +138,6 @@ def _observed(output):
 
 
 def run_point(spec):
-    import types
-
     import nnsight
     from nnsight.modeling.vllm import VLLM
     from vllm import SamplingParams
@@ -164,14 +162,12 @@ def run_point(spec):
     direction = somna_eq5._direction(spec, tok)
     steer_block = model.model.layers[spec["steer_layer"]]
     read_block = model.model.layers[spec["read_layer"]]
-    held = types.SimpleNamespace(v=direction, moved=None)
-    with model.edit(name=EDIT) as (tracer, edit):
+    # a vectorized edit keeps no state between steps: the vector is moved where it is added
+    with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
         rows = nnsight.save([])
         for _ in tracer.all():
             out = steer_block.output
-            if held.moved is None or held.moved.device != out[0].device or held.moved.dtype != out[0].dtype:
-                held.moved = held.v.to(device=out[0].device, dtype=out[0].dtype)
-            out[0].add_(held.moved)
+            out[0].add_(direction.to(device=out[0].device, dtype=out[0].dtype))
             read = read_block.output
             rows.append((read[0][-1:] + read[1][-1:]).cpu())
 

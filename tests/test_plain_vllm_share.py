@@ -3,9 +3,9 @@ and CUDA-graph mode and tensor-parallel size (design §12.14)."""
 from isb.jobs.score import attach_plain_vllm, engine_run
 
 
-def _run(version, compiled=True, graphs=True, tp=1):
+def _run(version, compiled=True, graphs=True, tp=1, pp=1):
     return {"vllm": version, "torch_compile": compiled, "cuda_graphs": graphs,
-            "tensor_parallel_size": tp}
+            "tensor_parallel_size": tp, "pipeline_parallel_size": pp}
 
 
 def _result(mode, run, vanilla_ms=None):
@@ -99,3 +99,24 @@ def test_floors_match_tensor_parallel_size_and_graphs_without_compile_have_no_fl
     assert "overhead_vs_plain_vllm" not in graphs                         # no stock engine runs this
     assert graphs["plain_vllm_default"] == "plain-tp2"
     assert graphs["overhead_vs_plain_vllm_default"] == 4.0
+
+
+def test_floors_match_pipeline_parallel_size(tmp_path):
+    # two plain engines over eight GPUs, PP=2 x TP=4 and PP=4 x TP=2, plus PP=2 and PP=4 at one TP
+    log = tmp_path / "execution.log"
+    log.write_text("(EngineCore pid=7) INFO Initializing a V1 LLM engine (v0.33.0) with config: "
+                   "model='m', tensor_parallel_size=2, pipeline_parallel_size=4, "
+                   "enforce_eager=False, compilation_config={'mode': <CompilationMode.VLLM_COMPILE"
+                   ": 3>, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>}\n")
+    assert engine_run(log) == _run("0.33.0", tp=2, pp=4)
+    results = {"plain-pp2": _result("plain", _run("0.33.0", tp=2, pp=2), 10.0),
+               "plain-pp4": _result("plain", _run("0.33.0", tp=2, pp=4), 16.0),
+               "system-pp2": _result("opt", _run("0.33.0", tp=2, pp=2)),
+               "system-pp4": _result("opt", _run("0.33.0", tp=2, pp=4)),
+               "system-pp1": _result("opt", _run("0.33.0", tp=2))}
+    by = _rows(results, ("system-pp2", "system-pp4", "system-pp1"))      # no "same engine mode" raise
+    assert by["system-pp2"]["plain_vllm"] == "plain-pp2"
+    assert by["system-pp2"]["overhead_vs_plain_vllm"] == 3.2
+    assert by["system-pp4"]["plain_vllm"] == "plain-pp4"
+    assert by["system-pp4"]["overhead_vs_plain_vllm"] == 2.0
+    assert "plain_vllm" not in by["system-pp1"]                          # no one-stage floor ran

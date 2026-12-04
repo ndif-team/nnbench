@@ -511,3 +511,61 @@ def test_a_model_with_a_different_layer_count_fails_the_job(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="6 layers"):
         worker.main(lambda restored: (Backend(), RunConfig(engine=EngineConfig("vllm"))),
                     job=job, output=job / "out")
+
+
+@pytest.mark.parametrize("mode,fails", [("plain", True), ("async", False)],
+                         ids=["plain-vllm-job", "another-system"])
+def test_a_plain_vllm_job_whose_plain_request_raised_is_a_failed_job(tmp_path, monkeypatch, mode,
+                                                                     fails):
+    """The plain-vLLM job is the floor of every other system's rows, so a plain request that
+    raised leaves it nothing to publish; another system keeps its cells and records the error."""
+    import json
+
+    import isb.runs
+    from isb.backends.base import Backend as BaseBackend
+
+    method, backend_name, interface = "dead_plain_fixture", "dead-plain-cpu", "dead_plain_sys"
+    monkeypatch.setenv("ISB_BACKEND", backend_name)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(timing, "force_gc", lambda: None)
+    monkeypatch.setattr(isb.runs, "resolve_provenance", lambda run: {
+        "engine": {"kind": run.engine.kind, "mode": run.engine.mode}, "client": {}, "host": {},
+        "deployment": {}})
+    monkeypatch.setattr(registry, "CELLS", dict(registry.CELLS))
+
+    @registry.cell(method, family="gpt2", backend=interface)
+    def readout(be, model, prompts, *, depth=1):
+        return torch.ones(len(prompts), 3)
+
+    class Backend(BaseBackend):
+        name = interface
+
+        def load(self, repo):
+            return SimpleNamespace(config=SimpleNamespace(_commit_hash="rev"),
+                                   tokenizer=SimpleNamespace(get_vocab=lambda: {"x": 0}))
+
+        def plain(self, model, units, *, new_tokens=1):
+            raise RuntimeError("EngineDeadError: the engine core process died")
+
+    spec = CellConfig("dead-plain", method, "gpt2", "test/model",
+                      [ExecutionRegime("interactive", ["first prompt"])],
+                      [TaskSpec("read", {"depth": 2})], BaselineSpec({"depth": 1}), None,
+                      warmup=0, n_trials=1, protocol_absence_reason="CPU fixture")
+    job = tmp_path / "exp"
+    experiment = contract.prepare(spec, job)
+    output = job / backend_name
+
+    def create(restored):
+        return Backend(), RunConfig(engine=EngineConfig("vllm", mode=mode))
+
+    if not fails:
+        worker.main(create, job=job, output=output)
+        result = contract.validate_result(output, experiment, backend_name)
+        records = {tuple(a["key"]): a["record"] for a in result["auxiliary_calls"]}
+        assert "EngineDeadError" in records[("__vanilla__", "interactive")]["error"]
+        return
+    with pytest.raises(RuntimeError, match="the plain request failed"):
+        worker.main(create, job=job, output=output)
+    result = json.loads((output / "result.json").read_text())
+    assert result["status"] == "failed" and "EngineDeadError" in result["error"]
+    assert not (output / "result.pt").exists()

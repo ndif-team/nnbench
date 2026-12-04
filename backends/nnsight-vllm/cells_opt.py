@@ -22,6 +22,12 @@ parameters, which are this rank's slice; so the lens projects through `model.log
 (vllm-parallelism.md's form) and the steering direction is the checkpoint's unembedding row
 (`readout.checkpoint_direction`), built before the edit and moved onto the stream inside it.
 
+On a backend with `vectorized` (backend_opt.py) the lens, harvest, generation capture, generation
+steering, monitor and last-token probe cells install their block with
+`model.edit(vectorized=True)`: the block is written for one request with inline operators, keeps
+no Python state between steps (a vector is moved onto the stream where it is used) and runs once
+per engine step for every request (nnsight modeling/vllm/vectorized.py lists the form).
+
 A `with` block must sit in the cell's own frame: nnsight compiles the block from that frame.
 Registered for family "llama" (vLLM Qwen2 paths `model.layers`, `model.norm`, `lm_head`), the
 Jacobian lens for every family through its profile. Outputs carry the unit axis at dim -2.
@@ -81,7 +87,18 @@ def logit_lens(be, model, units, *, layers="all", check=False):
     key = ("logit_lens", tuple(idx), check, attach)
     if not _ensure(be, key):
         norm, head = model.model.norm, model.lm_head
-        if attach:
+        if be.vectorized:
+            with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
+                h_rows = []
+                for i in idx:
+                    out = blocks[i].output
+                    h_rows.append(out[0][-1:] + out[1][-1:])
+                chunks = []
+                for s in range(0, len(h_rows), LENS_CHUNK):
+                    logits = model.logits_processor(head, norm(torch.cat(h_rows[s:s + LENS_CHUNK])))
+                    chunks.append(logits.cpu() if check else logits.argmax(-1, keepdim=True).cpu())
+                lens = torch.cat(chunks).save()                     # [n_layers, vocab] or [n_layers, 1]
+        elif attach:
             sum_last = be.ensure_attached(model, ("sum_last",), SumLast, rows="token")
             argmax_cpu = be.ensure_attached(model, ("argmax_cpu",), ArgmaxCpu, rows="token")
             with model.edit(name=EDIT) as (tracer, edit):
@@ -129,6 +146,50 @@ def residual_readout(be, model, units, *, layers):
     return torch.stack([s["stream"] for s in saves], dim=1)     # [n_layers, B, d]
 
 
+@cell("probe_readout", family="*", backend="nnsight_opt")
+def probe_readout(be, model, m, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64, residual=None):
+    """On a vectorized backend the operators that act on the last token alone ("none", "linear",
+    "sae") run as an installed vectorized edit: the seeded weights travel with the edit once and
+    the block moves them onto the served row's device and dtype where it reads. The span operators
+    ("ema", "attention_pool") need a request's whole span in one call, which a vectorized block
+    does not have, so they and every call on a backend without `vectorized` run the trace cell
+    (isb/methodologies/probe_readout.py). Returns `[B, width]`, or `[B, d]` for "none"."""
+    from isb.methodologies.observations import record_resolved
+    from isb.methodologies.probe_readout import probe_readout_vllm, seeded_rows
+    from isb.profiles import _resid
+
+    if not be.vectorized or operator in ("ema", "attention_pool"):
+        if be.vectorized:
+            be.clear_edit()             # a token-wise row's edit must not ride the trace's requests
+        return probe_readout_vllm(be, model, m, units, layer=layer, operator=operator, width=width,
+                                  decay=decay, heads=heads, values=values, residual=residual)
+    view = m.for_backend("vllm_sync")
+    residual = residual if residual is not None else view.default_residual("vllm_sync")
+    record_resolved(residual=residual)
+    blocks = view.blocks(model)
+    index = layer % len(blocks)
+    key = ("probe_readout", index, operator, width, residual)
+    if not _ensure(be, key):
+        block = blocks[index]
+        weights = None
+        if operator != "none":
+            d = checkpoint_direction(checkpoint_of(model), 0).shape[0]
+            weights = seeded_rows(d, width).to(dtype=view.head(model).weight.dtype)
+        with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
+            out = block.output
+            row = (out[0][-1:] + out[1][-1:] if residual == "fused"
+                   else _resid(out, residual)[-1:])                # the last token's stream
+            if weights is not None:
+                row = row @ weights.to(device=row.device, dtype=row.dtype).T
+                if operator == "sae":
+                    row = torch.relu(row)
+            probe = row.cpu().save()                                # [1, width] or [1, d]
+        be.remember_edit(key, edit)
+    saves = be.run_edit(model, units)
+    return torch.cat([s["probe"] for s in saves])                   # [B, width] or [B, d]
+
+
 @cell("activation_harvest", family="llama", backend="nnsight_opt")
 def activation_harvest(be, model, units, *, layer=None, export=True, residual=None, layers=None,
                        check=False):
@@ -152,9 +213,13 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
     idx = None if read is None else tuple(i % n for i in read)
     exporting = be.export_dir is not None and not check
     key = ("activation_harvest", None if layer is None else layer % n, idx, exporting)
+    # The harvest blocks are in the vectorized form as written (per-token values, converted and
+    # exported or saved), so one block serves both kinds of edit. The keyword is passed only when
+    # set: the releases before the paper branch do not take it.
+    form = {"vectorized": True} if be.vectorized else {}
     if exporting:
         if not _ensure(be, key):
-            with model.edit(name=EDIT) as (tracer, edit):
+            with model.edit(name=EDIT, **form) as (tracer, edit):
                 if idx is None:
                     acts = nnsight.save(blocks[layer % n].export(lambda out: out[0] + out[1]))
                 else:
@@ -167,7 +232,7 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
         be.export_flush(model)
         return exported_rows([s["acts"] for s in saves], be.export_dir, layered=idx is not None)
     if not _ensure(be, key):
-        with model.edit(name=EDIT) as (tracer, edit):
+        with model.edit(name=EDIT, **form) as (tracer, edit):
             if idx is None:
                 out = blocks[layer % n].output
                 acts = (out[0] + out[1]).cpu().save()
@@ -176,13 +241,14 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
                 for i in idx:
                     out = blocks[i].output                  # one read of each layer, to host
                     rows.append((out[0] + out[1]).cpu())
-                acts = torch.stack(rows).save()
+                # one `[tokens, d]` per layer: a vectorized edit has no stack over a request's tokens
+                acts = nnsight.save(rows)
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units)
     if idx is None:
         rows = torch.cat([s["acts"] for s in saves], dim=0)
         return rows.float() if check else rows
-    return torch.cat([s["acts"] for s in saves], dim=1)
+    return torch.cat([torch.stack(s["acts"]) for s in saves], dim=1)
 
 
 @cell("gen_capture", family="llama", backend="nnsight_opt")
@@ -205,7 +271,14 @@ def gen_capture(be, model, units, *, new_tokens, layer=None, layers=None, export
     key = ("gen_capture", idx, attach)
     if not _ensure(be, key):
         blocks = [model.model.layers[i] for i in idx]
-        if attach:
+        if be.vectorized:
+            with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
+                rows = nnsight.save([])
+                for _ in tracer.all():
+                    for block in blocks:                    # forward order
+                        out = block.output
+                        rows.append((out[0][-1:] + out[1][-1:]).cpu())
+        elif attach:
             sum_cpu = be.ensure_attached(model, ("sum_last_cpu",), SumLastCpu, rows="token")
             with model.edit(name=EDIT) as (tracer, edit):
                 rows = nnsight.save([])
@@ -296,7 +369,24 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
 
         unit = checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
         blocks = [model.model.layers[i] for i in idx]
-        if attach and alpha != 0:
+        if be.vectorized:
+            with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
+                if check:
+                    rows = nnsight.save([])
+                for _ in tracer.all():                                # prefill and every decode step
+                    if alpha != 0:
+                        for block in blocks:
+                            out = block.output
+                            direction = unit.to(device=out[0].device, dtype=out[0].dtype)
+                            stream = out[0] + out[1]
+                            if scale_by == "mean_norm":
+                                scale = stream.norm(dim=-1).mean()    # over this request's rows
+                            else:
+                                scale = stream.norm(dim=-1, keepdim=True)
+                            out[0][:] += (share * scale) * direction
+                    if check:
+                        rows.append(model.logits[-1:].cpu())
+        elif attach and alpha != 0:
             dtype = model.lm_head.weight.dtype
             steer_op = be.ensure_attached(
                 model, ("steer_op", target, float(share), str(dtype)),
@@ -404,7 +494,29 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
         blocks = model.model.layers
         early, late = blocks[probe_layer], blocks[layer]
         norm, head = model.model.norm, model.lm_head
-        if attach and monitor:
+        if be.vectorized:
+            # One worker runs the step for every request, so a request's branch is a
+            # `torch.where`: the late layer is read for all and an untriggered request adds zero.
+            with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
+                if check:
+                    rows = nnsight.save([])
+                for _ in tracer.all():                                # prefill and every decode step
+                    if monitor:
+                        out = early.output
+                        row = out[0][-1:] + out[1][-1:]               # newest fused-stream row
+                        if condition == "probe":
+                            score = (row.float() @ probe.to(device=row.device))[0]
+                        else:
+                            score = model.logits_processor(head, norm(row))[0, token_id].float()
+                        o = late.output
+                        direction = unit.to(device=o[0].device, dtype=o[0].dtype)
+                        stream = o[0][-1:] + o[1][-1:]
+                        delta = (alpha * stream.norm(dim=-1, keepdim=True)) * direction
+                        o[0][-1:] += torch.where(score > tau, delta, torch.zeros_like(delta))
+                        (o[0][-1:] + o[1][-1:]).cpu()                  # the monitor's log
+                    if check:
+                        rows.append(model.logits[-1:].cpu())
+        elif attach and monitor:
             dtype = model.lm_head.weight.dtype
             steer_log_op = be.ensure_attached(
                 model, ("steer_log_op", target, float(alpha), str(dtype)),

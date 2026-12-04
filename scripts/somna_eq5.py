@@ -267,20 +267,18 @@ def _direction(spec, tokenizer):
     return checkpoint_direction(spec["repo"], resolve_token(tokenizer, " Rome"))
 
 
-def _install_steer(model, layers, vector):
+def _install_steer(model, layers, vector, *, vectorized=True):
     """The W1 template: `vector` added in place to the fused stream after each of `layers`, at
-    the prefill and every decode step, installed on the engine under EDIT (pure single-request)."""
-    import types
-
+    the prefill and every decode step, installed on the engine under EDIT. Written for one
+    request; `vectorized` installs it to run once per engine step for every request
+    (`model.edit(vectorized=True)`), which keeps no state between steps, so the block moves the
+    vector onto the stream where it adds it."""
     targets = [model.model.layers[i] for i in layers]
-    held = types.SimpleNamespace(v=vector, moved=None)
-    with model.edit(name=EDIT) as (tracer, edit):
+    with model.edit(name=EDIT, vectorized=vectorized) as (tracer, edit):
         for _ in tracer.all():
             for block in targets:
                 out = block.output
-                if held.moved is None or held.moved.device != out[0].device or held.moved.dtype != out[0].dtype:
-                    held.moved = held.v.to(device=out[0].device, dtype=out[0].dtype)
-                out[0].add_(held.moved)
+                out[0].add_(vector.to(device=out[0].device, dtype=out[0].dtype))
     return edit
 
 
@@ -366,7 +364,7 @@ def run_prefix(spec):
     result = {"ttft_ms": {}, "pollution": None}
     if somna:
         alpha_norm = spec["alpha"] * _stream_norm(model, _prompt(tok, system, 999), layer)
-        _install_steer(model, [layer], _direction(spec, tok) * alpha_norm)
+        _install_steer(model, [layer], _direction(spec, tok) * alpha_norm, vectorized=False)
 
     def adhoc(prompt):
         # `edits=[]`: the trace runs its own block alone, as the mixed panel's ad-hoc tenant
@@ -554,8 +552,6 @@ def _somna_tenants(spec, run, n):
     nnsight docs/models/vllm-editing.md): a request runs the one it names (`edits=[name]`), none
     (`edits=[]`, the unhooked tenant), or its own ad-hoc trace with no installed edit. With
     `somna-taps` the three layers are declared taps, else the engine is eager."""
-    import types
-
     import nnsight
     from nnsight.modeling.vllm import VLLM
 
@@ -565,27 +561,25 @@ def _somna_tenants(spec, run, n):
     model = VLLM(spec["repo"], mode="async", dispatch=True, disable_log_stats=True, taps=taps,
                  enable_prefix_caching=False, **_COMMON)
     direction = _direction(spec, model.tokenizer)
-    steer = types.SimpleNamespace(v=direction, moved=None)
-    probe = types.SimpleNamespace(v=_probe_vector(direction), moved=None)
+    probe = _probe_vector(direction)
     steer_block, probe_block, read_block = (model.model.layers[layers[name]]
                                             for name in ("steer", "probe", "readout"))
     sampling = {"max_tokens": n, "min_tokens": n, "temperature": 0.0, "ignore_eos": True}
 
     async def install():
-        async with model.edit(name="steer") as (tracer, edit):
+        # vectorized edits: each block runs once per engine step for every request that names it,
+        # and keeps no state between steps, so a vector is moved where the block uses it
+        async with model.edit(name="steer", vectorized=True) as (tracer, edit):
             for _ in tracer.all():
                 out = steer_block.output
-                if steer.moved is None or steer.moved.device != out[0].device or steer.moved.dtype != out[0].dtype:
-                    steer.moved = steer.v.to(device=out[0].device, dtype=out[0].dtype)
-                out[0].add_(steer.moved)
-        async with model.edit(name="probe") as (tracer, edit):
+                out[0].add_(direction.to(device=out[0].device, dtype=out[0].dtype))
+        async with model.edit(name="probe", vectorized=True) as (tracer, edit):
             scores = nnsight.save([])
             for _ in tracer.all():
                 out = probe_block.output
-                if probe.moved is None or probe.moved.device != out[0].device or probe.moved.dtype != out[0].dtype:
-                    probe.moved = probe.v.to(device=out[0].device, dtype=out[0].dtype)
-                scores.append(((out[0][-1:] + out[1][-1:]) @ probe.moved).cpu())
-        async with model.edit(name="readout") as (tracer, edit):
+                row = out[0][-1:] + out[1][-1:]
+                scores.append((row @ probe.to(device=row.device, dtype=row.dtype)).cpu())
+        async with model.edit(name="readout", vectorized=True) as (tracer, edit):
             rows = nnsight.save([])
             for _ in tracer.all():
                 out = read_block.output

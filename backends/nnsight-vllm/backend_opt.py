@@ -16,6 +16,8 @@ graphs and serves only those locations (vLLM's breakable graphs; vLLM 0.27 or ne
 `*/opt/taps` configs. `mode: async-opt` runs the same cells on nnsight's AsyncLLM engine, one
 request per prompt, so concurrent and open-loop clients submit together. The cells are in
 cells_opt.py, registered for the `nnsight_opt` interface; backend.py hands both modes here.
+`vectorized: true` (the paper branch) has the cells install their blocks with
+`model.edit(vectorized=True)`: one worker per engine step runs the block for every request.
 """
 import contextlib
 import threading
@@ -36,8 +38,9 @@ class _InstalledEdits:
     name = "nnsight_opt"
     attach = True                       # attach small token-wise nn.Module ops via model.attach
 
-    def _setup(self, taps):
+    def _setup(self, taps, vectorized):
         self.taps = tuple(taps)
+        self.vectorized = vectorized    # cells install `model.edit(vectorized=True)` blocks
         self._edit = None               # (key, handle) of the edit installed on the engine
         self._attached = {}             # key -> attached Envoy on the currently loaded model
         self._attach_lock = threading.Lock()
@@ -116,9 +119,9 @@ class _InstalledEdits:
 
 
 class NnsightOptBackend(_InstalledEdits, VLLMSyncBackend):
-    def __init__(self, taps=(), **kwargs):
+    def __init__(self, taps=(), vectorized=False, **kwargs):
         super().__init__(**kwargs)
-        self._setup(taps)
+        self._setup(taps, vectorized)
 
     def load(self, repo: str):
         from nnsight.modeling.vllm import VLLM
@@ -139,9 +142,9 @@ class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
     """The same cells on nnsight's `VLLM(mode="async")`: each `generate` is one AsyncLLM request
     per prompt, driven on the persistent event loop, so concurrent clients share the engine."""
 
-    def __init__(self, taps=(), **kwargs):
+    def __init__(self, taps=(), vectorized=False, **kwargs):
         super().__init__(**kwargs)
-        self._setup(taps)
+        self._setup(taps, vectorized)
 
     def __getstate__(self):
         state = super().__getstate__()
@@ -183,7 +186,13 @@ class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
                 def uninstall():
                     run(registration.auninstall())
 
+                def check():
+                    # a vectorized edit's trial run, which the tracer's `__exit__` calls after
+                    # the install; `acheck` is read here, where only such an edit arrives
+                    run(registration.acheck())
+
                 registration.install, registration.uninstall = install, uninstall
+                registration.check = check
                 return registration
 
             tracer._handle = loop_handle
@@ -210,11 +219,14 @@ def create(spec, params, *, engine="sync"):
     taps = params.pop("taps", ())
     if taps == "auto":
         taps = spec_taps(spec)
+    vectorized = params.pop("vectorized", False)
 
     # nnsight builds the engine with enforce_eager=not taps (modeling/vllm/vllm.py, _load_sync
     # and _load_async).
     mode = "nnsight-opt" if engine == "sync" else "nnsight-async-opt"
     run = RunConfig(EngineConfig("vllm", mode=mode, params={
         **params, "enforce_eager": not taps, "taps": list(taps)}))
+    if vectorized:                      # recorded only when on: the other configs' records keep their keys
+        run.engine.params["vectorized"] = True
     cls = NnsightOptBackend if engine == "sync" else NnsightAsyncOptBackend
-    return cls(taps=taps, **params), run
+    return cls(taps=taps, vectorized=vectorized, **params), run

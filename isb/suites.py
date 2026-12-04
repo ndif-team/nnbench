@@ -90,7 +90,8 @@ _MONITOR = "conditional_gen_monitor"
 # without site-level coalescing. The first is the reference.
 _EQ2_PAPER = ("nnsight-vllm/paper", "nnsight-vllm/paper/no-coalesce",
               "nnsight-vllm/paper/opt", "nnsight-vllm/paper/opt/no-coalesce",
-              "nnsight-vllm/paper/opt/inline", "nnsight-vllm/paper/opt/inline/no-coalesce")
+              "nnsight-vllm/paper/opt/inline", "nnsight-vllm/paper/opt/inline/no-coalesce",
+              "nnsight-vllm/paper/opt/vectorized")
 _GEN_RATES = (6, 15, 30, 45, 56)
 _READ_RATES = (10, 25, 45, 70, 90)
 

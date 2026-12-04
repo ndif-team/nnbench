@@ -297,3 +297,39 @@ def test_catalog_rejects_malformed_entries(tmp_path, text, error):
     (system / "configs.yml").write_text(text)
     with pytest.raises(ValueError, match=error):
         layout.catalog("probe", tmp_path)
+
+
+@pytest.mark.parametrize("config,vectorized", [
+    ("paper/opt/vectorized", True), ("paper/opt/taps", True), ("paper/async/opt/taps", True),
+    ("paper/opt/taps/tp4", True), ("paper/opt/taps/tp8", True), ("paper/async/opt/taps/tp4", True),
+    ("paper/opt/taps/pp2-tp4", True), ("paper/opt/taps/pp4-tp2", True),
+    ("paper/opt/taps/pp2-tp4/no-elision", True), ("paper/opt/taps/pp4-tp2/no-elision", True),
+    ("paper/opt/taps/ep2", True), ("paper/opt/taps/ep4", True), ("paper/opt/taps/ep8", True),
+    ("paper/opt", False), ("paper/opt/no-coalesce", False), ("paper/opt/inline", False),
+    ("paper/opt/inline/no-coalesce", False), ("paper/opt/taps/inline", False),
+    ("0-8-2/opt/taps", False)])
+def test_vectorized_configs_hand_the_cells_a_vectorized_backend(monkeypatch, config, vectorized):
+    import importlib
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("NNSIGHT_VLLM_COALESCE", raising=False)
+    monkeypatch.setenv("ISB_ENGINE_OPTIONS", json.dumps(layout.config(f"nnsight-vllm/{config}").options))
+    monkeypatch.setattr(importlib.import_module("backends.nnsight-vllm.backend_opt"),
+                        "spec_taps", lambda spec: ["decoder_blocks.3.output"])
+    be, run = importlib.import_module("backends.nnsight-vllm.backend").create_backend(
+        SimpleNamespace(vllm_kwargs={}))
+    assert be.vectorized is vectorized
+    assert "vectorized" not in be._model_kwargs()           # a cell option, never an engine one
+    assert run.engine.params.get("vectorized", False) is vectorized
+    assert ("vectorized" in run.engine.params) is vectorized    # the other records keep their keys
+
+
+def test_the_trace_configs_and_the_eager_vectorized_config_are_as_eq2_runs_them():
+    from isb.suites import _EQ2_PAPER
+
+    for name in ("paper", "paper/tp4", "paper/tp8", "paper/async/tp4"):
+        assert "vectorized" not in layout.config(f"nnsight-vllm/{name}").options
+    eager = layout.config("nnsight-vllm/paper/opt/vectorized").options
+    assert eager["mode"] == "opt" and eager["vectorized"] is True and "taps" not in eager
+    assert "nnsight-vllm/paper/opt/vectorized" in _EQ2_PAPER

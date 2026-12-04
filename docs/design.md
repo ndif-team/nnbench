@@ -1386,6 +1386,17 @@ written, from the store's records or the read-back. After each read the executor
 backend's `discard_exports`, which empties the store files or the table; `between_calls` never does,
 since under a concurrent or open-loop pattern it runs while other calls' results are still unread.
 The no-elision PP configs (`paper/opt/taps/pp*/no-elision`) keep the reply path (`.save()`).
+
+**Vectorized edits (2026-12-04).** `vectorized: true` in a paper opt config's options
+(`backends/nnsight-vllm/configs.yml`: `paper/opt/vectorized` on the eager engine, and every
+`paper/opt/taps*` and `paper/async/opt/taps*` config except the two `taps/inline` controls) sets
+`be.vectorized`, and the opt cells then install their block with `model.edit(vectorized=True)`:
+written for one request with inline operators and no attached module, run once per engine step for
+every request. This covers `logit_lens`, `activation_harvest`, `gen_capture`, `gen_steering`,
+`conditional_gen_monitor` (a request's branch is a `torch.where`) and the last-token operators of
+`probe_readout`. The span operators of `probe_readout`, `activation_patching`, `steering`,
+`ablation`, `residual_readout` and `jacobian_lens` keep their per-request edit or trace. The option
+is recorded in the run's engine params only when set.
 The job scorer compares check outputs through `isb/oracle/checks.py`: a methodology registers its own
 check with `check_of(methodology)` (`check(expected, actual, case)`, where `case` carries the regime,
 the label and both sides' outputs for checks that need other rows), and every other methodology uses

@@ -39,13 +39,15 @@ _ENGINE_START = re.compile(r"Initializing a V1 LLM engine \(v([^)]+)\) with conf
 _COMPILE = re.compile(r"'mode': <CompilationMode\.(\w+): \d+>")
 _GRAPHS = re.compile(r"'cudagraph_mode': <CUDAGraphMode\.(\w+)")
 _TP = re.compile(r"tensor_parallel_size=(\d+)")
+_PP = re.compile(r"pipeline_parallel_size=(\d+)")
 
 
 def engine_run(log):
     """What a job's vLLM engine ran, from the engine's own startup line in the job's log
     ("Initializing a V1 LLM engine (v<version>) with config: ..."): {"vllm": version,
     "torch_compile": compilation mode other than CompilationMode.NONE, "cuda_graphs":
-    cudagraph_mode other than CUDAGraphMode.NONE, "tensor_parallel_size"}. What ran can differ from
+    cudagraph_mode other than CUDAGraphMode.NONE, "tensor_parallel_size",
+    "pipeline_parallel_size"}. What ran can differ from
     the declared options: nnsight's taps and interp-engine's static points set
     VLLM_USE_BREAKABLE_CUDAGRAPH, which turns torch.compile off and keeps CUDA graphs on under
     enforce_eager=False. None when the log has no such line (an HF job, or an engine that never
@@ -65,31 +67,34 @@ def engine_run(log):
                 raise ValueError(f"{log}: engine startup line without compilation mode, "
                                  f"cudagraph_mode or tensor_parallel_size")
             compile_mode, graph_mode, tp = (field.group(1) for field in fields)
-            runs.add((start.group(1), compile_mode != "NONE", graph_mode != "NONE", int(tp)))
+            # a vLLM whose startup line does not print the pipeline size ran one stage
+            pp = _PP.search(config)
+            runs.add((start.group(1), compile_mode != "NONE", graph_mode != "NONE", int(tp),
+                      int(pp.group(1)) if pp else 1))
     if len(runs) > 1:
         raise ValueError(f"{log}: engines started with different configurations: {sorted(runs)}")
     if not runs:
         return None
-    version, torch_compile, cuda_graphs, tp = runs.pop()
+    version, torch_compile, cuda_graphs, tp, pp = runs.pop()
     return {"vllm": version, "torch_compile": torch_compile, "cuda_graphs": cuda_graphs,
-            "tensor_parallel_size": tp}
+            "tensor_parallel_size": tp, "pipeline_parallel_size": pp}
 
 
 def _floor_key(run, regime):
     return (run["vllm"], run["torch_compile"], run["cuda_graphs"], run["tensor_parallel_size"],
-            regime)
+            run["pipeline_parallel_size"], regime)
 
 
 def attach_plain_vllm(rows, results):
     """Whole-system overhead: each timed row on a vLLM engine is divided by the no-intervention
     request of a plain-vLLM job whose engine ran the same vLLM version, torch.compile on or off,
-    CUDA graphs on or off and tensor-parallel size, in the same regime. A plain job is one whose
+    CUDA graphs on or off and tensor- and pipeline-parallel sizes, in the same regime. A plain job is one whose
     provenance declares engine mode "plain"; its `__vanilla__` record is the floor. The mode is
     what each engine ran (`engine_run`, from the job's own log), so an eager system's ratio does not
     absorb the CUDA-graph gap, and a system running CUDA graphs without torch.compile, which no
     plain vLLM config runs, gets no `overhead_vs_plain_vllm`. Every row whose mode is not vLLM's
     default (torch.compile and CUDA graphs) also gets `overhead_vs_plain_vllm_default`, against the
-    default engine at the same version and tensor-parallel size: the cost a user pays relative to
+    default engine at the same version and parallel sizes: the cost a user pays relative to
     plain vLLM as shipped. A ratio is None where either record is saturated (isb/jobs/schema.py).
     `results` maps backend -> {"provenance", "auxiliary_calls", "engine_run"}; a job without an
     engine run (an HF job, an older log) matches nothing."""
