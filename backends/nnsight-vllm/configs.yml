@@ -15,6 +15,8 @@ images:
   # and PPInterleaver coalescer settle/serve fix, pure single-request, zero batched.py)
   paper: {VLLM_IMAGE: vllm/vllm-openai:v0.33.0, NNSIGHT_REPO: "https://github.com/khaiwang/nnsight.git",
           NNSIGHT_REF: d3fbc895}
+  overnight: {VLLM_IMAGE: vllm/vllm-openai:v0.33.0, NNSIGHT_REPO: "https://github.com/khaiwang/nnsight.git",
+              NNSIGHT_REF: e807f418}
 configs:
   default:
     image: default
@@ -110,3 +112,12 @@ configs:
   paper/opt/taps/ep4: {image: paper, options: {<<: *paper, mode: opt, taps: auto, vectorized: true, tensor_parallel_size: 4, enable_expert_parallel: true}, gpus: 4}
   paper/ep8: {image: paper, options: {<<: *paper, tensor_parallel_size: 8, enable_expert_parallel: true}, gpus: 8}
   paper/opt/taps/ep8: {image: paper, options: {<<: *paper, mode: opt, taps: auto, vectorized: true, tensor_parallel_size: 8, enable_expert_parallel: true}, gpus: 8}
+  # Combined overnight optimizations (async PP BackwardChannel + standalone OS Store writer + GemmaRMSNorm coalesce)
+  overnight/opt/taps: {image: overnight, options: {<<: *paper, mode: opt, taps: auto, vectorized: true}}
+  overnight/opt/taps/tp4: {image: overnight, options: {<<: *paper, mode: opt, taps: auto, vectorized: true, tensor_parallel_size: 4}, gpus: 4}
+  overnight/opt/taps/tp8: {image: overnight, options: {<<: *paper, max_model_len: 8192, mode: opt, taps: auto, vectorized: true, tensor_parallel_size: 8}, gpus: 8}
+  overnight/opt/taps/pp2-tp4: {image: overnight, options: {<<: *paper, max_model_len: 8192, mode: opt, taps: auto, vectorized: true, pipeline_parallel_size: 2, tensor_parallel_size: 4}, gpus: 8}
+  overnight/opt/taps/pp4-tp2: {image: overnight, options: {<<: *paper, max_model_len: 8192, mode: opt, taps: auto, vectorized: true, pipeline_parallel_size: 4, tensor_parallel_size: 2}, gpus: 8}
+  overnight/opt/taps/ep2: {image: overnight, options: {<<: *paper, mode: opt, taps: auto, vectorized: true, tensor_parallel_size: 2, enable_expert_parallel: true}, gpus: 2}
+  overnight/opt/taps/ep4: {image: overnight, options: {<<: *paper, mode: opt, taps: auto, vectorized: true, tensor_parallel_size: 4, enable_expert_parallel: true}, gpus: 4}
+  overnight/opt/taps/ep8: {image: overnight, options: {<<: *paper, mode: opt, taps: auto, vectorized: true, tensor_parallel_size: 8, enable_expert_parallel: true}, gpus: 8}
