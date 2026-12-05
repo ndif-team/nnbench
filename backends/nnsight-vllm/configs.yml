@@ -77,6 +77,7 @@ configs:
   # two `taps/inline` controls, whose `attach: false` a vectorized cell does not read; here on
   # the eager engine for EQ2's fixed-eager comparison.
   paper/opt/vectorized: {image: paper, options: {<<: *paper, mode: opt, vectorized: true}}
+  paper/opt/taps/attached: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: true, attach: true}}
   paper/opt/taps/no-coalesce: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: false}}
   paper/opt/taps/inline: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: true, attach: false}}
   paper/opt/taps/inline/no-coalesce: {image: paper, options: {<<: *paper, mode: opt, taps: auto, coalesce: false, attach: false}}
