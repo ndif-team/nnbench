@@ -12,6 +12,7 @@ from ..jobs.schema import (PLAN_VERSION, REPORT_READ, REPORT_VERSION, WIRE_READ,
                            drop_saturated_floors, upgrade_calls, upgrade_rows)
 from ..protocol import InterventionSpec
 from ..runs import coordinate_config, run_coordinates, read_coordinates
+from ..sweep.spec import is_per_prompt_reference
 
 
 def read_json(path):
@@ -80,8 +81,8 @@ def auxiliary_calls(rows):
             raise ValueError("auxiliary call must be an object")
         key = row.get("key")
         if (not isinstance(key, list) or len(key) != 2 or not all(isinstance(k, str) for k in key)
-                or key[0] not in {"__baseline__", "__effect__", "__vanilla__", "batched_perprompt",
-                                  "offline_perprompt"}
+                or not (key[0] in {"__baseline__", "__effect__", "__vanilla__"}
+                        or is_per_prompt_reference(key[0]))
                 or not isinstance(row.get("record"), dict)):
             raise ValueError("invalid auxiliary call key or record")
         if tuple(key) in seen:

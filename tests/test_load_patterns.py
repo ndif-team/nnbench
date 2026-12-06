@@ -523,3 +523,96 @@ def test_coordinates_rebuilt_from_a_frozen_record_keep_load_regimes_apart(tmp_pa
         regimes=[{**w, "data": w.get("data_name")} for w in record["regimes"]],
         cases=record["tasks"], inputs_sha256=experiment["inputs_sha256"])
     assert [r["load"]["batch_size"] for r in coordinates["regimes"]] == [4, None]
+
+
+# ---- a capped offline load runs a length-stratified sample -------------------------------------
+
+def test_stratified_takes_every_stride_th_unit_by_length_in_source_order():
+    from isb.sweep.spec import stratified
+
+    units = [f"{'x' * length}" for length in (9, 1, 5, 3, 7, 2, 8, 4)]
+    # by length: indices 1, 5, 3, 7, 2, 4, 6, 0; stride 2 from offset 1 -> 5, 7, 4, 0
+    assert stratified(units, 4) == [units[0], units[4], units[5], units[7]]
+    assert stratified(units, 8) == units and stratified(units, 4) == stratified(list(units), 4)
+    ties = ["aa", "bb", "cc", "dd"]
+    assert stratified(ties, 2) == ["bb", "dd"]            # equal lengths keep their source order
+    pairs = [("a" * n, "b") for n in (4, 1, 3, 2)]
+    assert stratified(pairs, 2) == [pairs[0], pairs[3]]   # a pair is as long as its first prompt
+    with pytest.raises(ValueError):
+        stratified(units, 9)
+
+
+def test_a_capped_offline_load_samples_only_the_batch_sizes_that_need_more_calls():
+    from isb.data import load_data, DataRef
+    from isb.sweep.spec import stratified
+
+    spec, _ = instantiate(WORKLOADS["logit_lens"], "gpt2", regimes=("offline",),
+                          loads=(Offline(256, (1, 16, 64, 256), max_calls=16),),
+                          data=DataRef("ultrachat", 256))
+    regimes = {r.name: r for r in spec.regimes}
+    pool, _ = load_data(DataRef("ultrachat", 256))
+    assert [len(regimes[f"offline/b{b}"].units) for b in (1, 16, 64, 256)] == [16, 256, 256, 256]
+    assert regimes["offline/b1"].sampled_from == 256
+    assert all(regimes[f"offline/b{b}"].sampled_from is None for b in (16, 64, 256))
+    sample = regimes["offline/b1"].units
+    assert sample == stratified(pool, 16) and regimes["offline/b16"].units == pool
+    # the sample spans the source's lengths: one unit from each sixteenth of the length order
+    ordered = sorted(pool, key=len)
+    assert [ordered.index(u) // 16 for u in sorted(sample, key=len)] == list(range(16))
+    # without the cap nothing changes
+    plain, _ = instantiate(WORKLOADS["logit_lens"], "gpt2", regimes=("offline",),
+                           loads=(Offline(256, (1, 16)),))
+    assert all(len(r.units) == 256 and r.sampled_from is None for r in plain.regimes)
+    with pytest.raises(ValueError, match="max_calls"):
+        Offline(16, (1,), max_calls=0)
+
+
+def test_a_sampled_regime_round_trips_the_job_contract_and_names_its_own_reference(tmp_path):
+    from isb.jobs.contract import prepare, restore_spec
+    from isb.runs import read_coordinates, spec_coordinates
+    from isb.sweep.spec import is_per_prompt_reference, per_prompt_reference
+
+    spec, _ = instantiate(WORKLOADS["logit_lens"], "gpt2", regimes=("offline",),
+                          loads=(Offline(64, (1, 16), max_calls=4),))
+    experiment = prepare(spec, tmp_path / "experiment")
+    frozen = experiment["spec"]["regimes"]
+    assert frozen[0]["sampled_from"] == 64 and frozen[0]["units"] == 4
+    assert "sampled_from" not in frozen[1]                # an unsampled regime's record is unchanged
+    restored, _ = restore_spec(tmp_path / "experiment")
+    assert [r.units for r in restored.regimes] == [r.units for r in spec.regimes]
+    assert [r.sampled_from for r in restored.regimes] == [64, None]
+    loads = [r["load"] for r in read_coordinates(spec_coordinates(spec, "hf"))["regimes"]]
+    assert loads[0]["sampled_from"] == 64 and "sampled_from" not in loads[1]
+    assert per_prompt_reference("offline/b1", sampled=True) == "offline_perprompt/b1"
+    assert per_prompt_reference("offline/b16") == "offline_perprompt"
+    assert reference_key("offline/b1", "r", sampled=True) == ("offline_perprompt/b1", "r")
+    assert reference_key("offline/b1", "r", "equivalence", sampled=True) == ("offline/b1", "r")
+    assert is_per_prompt_reference("offline_perprompt/b1") and not is_per_prompt_reference("offline/b1")
+
+
+def test_a_sampled_offline_regime_is_scored_against_its_own_units(tmp_path):
+    """B=1 runs a sample and B=4 every unit, so each keeps the per-unit stack of the units it ran."""
+    from isb.runfile import load_run
+    from isb.sweep.spec import stratified
+
+    units = [f"p{i}" + "x" * (7 * i % 5) for i in range(8)]
+    sample = stratified(units, 2)
+    spec = CellConfig(
+        name="load", methodology="m", family="f", repo="r",
+        protocol_absence_reason="Synthetic load-pattern fixture",
+        regimes=[ExecutionRegime("offline", sample, batch_size=1, score_units=4, sampled_from=8),
+                 ExecutionRegime("offline", units, batch_size=4, score_units=4)],
+        tasks=[({}, "t")], baseline=BaselineSpec(params={}), effect=None, warmup=0, n_trials=1)
+    _execute(tmp_path, "ref", "transformers", _Backend(), spec=spec)
+    out, prov = load_run(str(tmp_path), "ref")
+    meta = out[("__meta__",)]
+    assert meta[("offline/b1", "t")]["load"]["units"] == 2
+    assert meta[("offline/b1", "t")]["load"]["sampled_from"] == 8
+    assert "sampled_from" not in meta[("offline/b4", "t")]["load"]
+    assert out[("offline_perprompt/b1", "t")].shape == (2, 8)
+    assert out[("offline_perprompt", "t")].shape == (4, 8)
+    assert torch.equal(out[("offline/b1", "t")], out[("offline_perprompt/b1", "t")])
+    assert torch.equal(out[("offline/b4", "t")], out[("offline_perprompt", "t")])
+    assert not torch.equal(out[("offline_perprompt/b1", "t")], out[("offline_perprompt", "t")][:2])
+    with pytest.raises(ValueError, match="sampled_from"):
+        ExecutionRegime("offline", units, batch_size=1, sampled_from=8)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .contract import read_experiment, unpack, validate_result, write_json
 from .schema import REPORT_VERSION, latency_ratio
-from isb.sweep.spec import reference_key, regime_kind
+from isb.sweep.spec import reference_key, regime_kind, regime_name
 from isb.validation import POLICY_VERSION, performance_eligible
 
 
@@ -169,6 +169,9 @@ def score_experiment(directory, backends, reference=None, comparison="correctnes
             except ValueError as error:
                 incompatible = str(error)
         spec = unpack(experiment["spec"])
+        # the regimes that ran a sample of their source keep a per-unit reference of their own
+        sampled = {regime_name(regime["kind"], regime) for regime in spec["regimes"]
+                   if regime.get("sampled_from") is not None}
         for cell in result["cells"]:
             row = {"backend": backend, **cell}
             key = (cell["regime"], cell["label"])
@@ -197,7 +200,7 @@ def score_experiment(directory, backends, reference=None, comparison="correctnes
             else:
                 # An alternative realization is scored against the reference's default for its row.
                 row_label = cell.get("row", cell["label"])
-                refkey = reference_key(key[0], row_label, comparison)
+                refkey = reference_key(key[0], row_label, comparison, sampled=key[0] in sampled)
                 expected = ref[1]["outputs"].get(refkey)
                 actual = artifact["outputs"].get(key)
                 effect = ref[1]["outputs"].get(("__meta__",), {}).get(("__effect__", key[0]))

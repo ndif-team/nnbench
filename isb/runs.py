@@ -243,9 +243,15 @@ def _validate_coordinates(c):
                 or regime["data"] is not None and not isinstance(regime["data"], str)):
             raise ValueError("invalid coordinate regime settings")
         load = regime.get("load")
+        # an offline regime that ran a sample of its source also records `sampled_from`
+        optional = {"sampled_from"} if regime["kind"] == "offline" else set()
         if load is not None and (not isinstance(load, dict) or not kind.load
-                                 or set(load) != set(kind.load)):
+                                 or set(load) - optional != set(kind.load)):
             raise ValueError("invalid coordinate load settings")
+        sampled_from = (load or {}).get("sampled_from")
+        if "sampled_from" in (load or {}) and (type(sampled_from) is not int
+                                                or sampled_from <= regime["units"]):
+            raise ValueError("a sampled regime's source must hold more units than it ran")
         name = regime_name(regime["kind"], load)
         if complete and (name in kinds or regime["kind"] == "generation" and regime["new_tokens"] == 0):
             raise ValueError("duplicate regime or missing generation length")
@@ -283,6 +289,8 @@ def _load_settings(regime: dict) -> dict:
     load = regime.get("load")
     if load is None:
         load = {key: regime[key] for key in LOAD_FIELDS[regime["kind"]] if key in regime}
+        if regime.get("sampled_from") is not None:
+            load["sampled_from"] = regime["sampled_from"]
     return dict(load)
 
 
@@ -330,8 +338,9 @@ def spec_coordinates(spec, interface: str, *, inputs_sha256=None, config=None) -
         interface=interface,
         regimes=[{"kind": r.kind, "units": len(r.units), "data": r.data_name,
                   "new_tokens": r.new_tokens, "aggregate": r.aggregate, "data_knobs": r.data_knobs,
-                  **({"load": {k: getattr(r, k) for k in LOAD_FIELDS[r.kind]}} if r.kind in LOAD_KINDS
-                     else {})}
+                  **({"load": {**{k: getattr(r, k) for k in LOAD_FIELDS[r.kind]},
+                               **({"sampled_from": r.sampled_from} if r.sampled_from is not None
+                                  else {})}} if r.kind in LOAD_KINDS else {})}
                  for r in spec.regimes],
         cases=[{"label": t.label, "params": t.params} for t in spec.tasks],
         protocol=spec.protocol.coordinate() if spec.protocol is not None else None,

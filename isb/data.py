@@ -109,6 +109,37 @@ def _wikitext():
     return load
 
 
+def _prompts(directory: str):
+    """A prompt snapshot `data/<directory>/<directory>.json`, its items' `prompt` fields in file
+    order (data/ultrachat/README.md, data/wikitext_raw/README.md)."""
+    def load(n=None):
+        path = f"data/{directory}/{directory}.json"
+        items = json.load(open(_DATA_DIR / directory / f"{directory}.json"))["items"]
+        return _first([it["prompt"] for it in items], n, path)
+    return load
+
+
+# characters per Llama-3 token on the wikitext snapshot (all 256 paragraphs: 75,917 characters,
+# 17,441 tokens), which sizes the long-context units below
+_WIKITEXT_CHARS_PER_TOKEN = 4.35
+
+
+def _wikitext_long(tokens: int):
+    """Long-context prompts of about `tokens` Llama-3 tokens: unit i joins the snapshot's
+    paragraphs from paragraph i on, wrapping to the first after the last (so a unit longer than
+    the snapshot repeats paragraphs), cut at a word boundary."""
+    def load(n=None):
+        items = [it["prompt"] for it in json.load(open(_DATA_DIR / "wikitext" / "wikitext.json"))["items"]]
+        size = int(tokens * _WIKITEXT_CHARS_PER_TOKEN)
+        units = []
+        for start in range(len(items)):
+            text, i = "", start
+            while len(text) < size:
+                text += ("\n\n" if text else "") + items[i % len(items)]
+                i += 1
+            units.append(text[:size].rsplit(" ", 1)[0])
+        return _first(units, n, "data/wikitext/wikitext.json")
+    return load
 def _generated(fn):
     def load(n=None):
         if n is None:
@@ -133,6 +164,10 @@ def _sources() -> dict:
     out["mib/ioi_prompts"] = Source("prompt", _mib_ioi("prompt"))
     out["counterfact"] = Source("prompt", _counterfact())
     out["wikitext"] = Source("prompt", _wikitext())
+    out["wikitext/16k"] = Source("prompt", _wikitext_long(16_000))
+    out["wikitext/32k"] = Source("prompt", _wikitext_long(32_000))
+    out["ultrachat"] = Source("prompt", _prompts("ultrachat"))
+    out["wikitext_raw"] = Source("prompt", _prompts("wikitext_raw"))
     return out
 
 

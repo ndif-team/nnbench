@@ -87,6 +87,8 @@ def prepare(spec, directory, *, seed=0):
         kinds.add(name)
         for key in set(ALL_LOAD_FIELDS) - set(regime_kind(regime["kind"]).load):
             regime.pop(key, None)     # each regime records only its own pattern's settings
+        if regime["sampled_from"] is None:
+            del regime["sampled_from"]    # recorded only by a regime that ran a sample
         units = regime.pop("units")
         if not units:
             raise ValueError(f"regime {name} has no units")

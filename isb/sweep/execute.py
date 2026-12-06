@@ -1,7 +1,8 @@
 """Execute one run: (spec × data × RunConfig) -> one run file, <out_dir>/<run_name>.pt
 (isb/runfile.py): `outputs` {(regime name, label): cpu tensor} holds every cell's check output (an
 alternative realization under its own label, `<row> [k=v]`), the per-unit stacks a multi-unit call
-is scored against (("batched_perprompt" | "offline_perprompt", label)) and ("__meta__",), the
+is scored against (("batched_perprompt" | "offline_perprompt" | "offline_perprompt/b<B>" for an
+offline regime that ran a sample of its source, label)) and ("__meta__",), the
 per-cell perf (with `returned_bytes`, the tensor bytes one timed call hands the client), errors and
 effective params; `provenance` is the client/deployment/engine/host
 record with the run's coordinates (isb/runs.py `run_coordinates`).
@@ -38,7 +39,7 @@ from ..jobs.schema import latency_ratio, measured
 from ..runfile import save_run
 from ..runs import RunConfig, cell_interface, make_backend, resolve_provenance, spec_coordinates
 from ..sweep.guards import compute_effect_size
-from ..sweep.spec import LOAD_KINDS, REGIME_KINDS
+from ..sweep.spec import LOAD_KINDS, REGIME_KINDS, per_prompt_reference
 
 
 # ---- cell-call helpers (shared with tests) ----------------------------------------------------
@@ -242,7 +243,10 @@ def _load_record(regime, result):
     latency = result.median_pass_ms if regime.kind == "offline" else result.percentile(50)
     return measured({"median_latency_ms": latency, "std_latency_ms": None,
                      "peak_mem_mb": result.peak_mem_mb, "throughput": result.throughput,
-                     "load": result.summary()}, regime.name)
+                     # `units` is what a pass ran; a sampled regime also says what it sampled from
+                     "load": {**result.summary(),
+                              **({"sampled_from": regime.sampled_from}
+                                 if regime.sampled_from is not None else {})}}, regime.name)
 
 
 def _measure(spec, regime, be, model, prepare):
@@ -386,12 +390,11 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
         timed_cases.append((key, case, call, alternative, out if call.checks else None))
         out = None
 
-    reference = None
-    if regime.kind == "batched":
-        reference, scored = "batched_perprompt", regime.units
-    elif regime.kind == "offline" and not any(k[0] == "offline_perprompt" for k in meta):
-        reference, scored = "offline_perprompt", regime.units[:regime.score_units]   # once per run
-    if reference is not None:
+    # the per-unit stack this regime is scored against: every unit of a batch, or the leading
+    # scored units of an offline sweep, which the run's unsampled offline regimes share
+    reference = per_prompt_reference(name, regime.sampled_from is not None)
+    scored = regime.units if regime.kind == "batched" else regime.units[:regime.score_units]
+    if reference is not None and not any(k[0] == reference for k in meta):       # once per run
         for task in spec.tasks:
             key = (reference, task.label)
             record = meta[key] = {}
@@ -407,7 +410,7 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
         try:
             out = _checked(regime, call, be, model)
             if regime.kind == "offline":
-                per_unit = outputs.get(("offline_perprompt", (alternative or {}).get("row", label)))
+                per_unit = outputs.get((reference, (alternative or {}).get("row", label)))
                 if per_unit is not None:        # else scoring reports the gap
                     out = _first_rows(out, per_unit.shape[-2 if per_unit.dim() >= 2 else 0])
             outputs[(name, label)] = out

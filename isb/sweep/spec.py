@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from ..protocol import InterventionSpec, protocol_for
@@ -52,6 +52,9 @@ class ExecutionRegime:
     rate: float = 0.0
     score_units: int = 16
     passes: int = 1           # load patterns: timed sweeps over all units, after one warm-up
+    # offline: when set, `units` is the length-stratified sample (`stratified`) of the first
+    # `sampled_from` units of the source, taken because the load capped its calls (`Offline.max_calls`)
+    sampled_from: int | None = None
 
     def __post_init__(self):
         from ..data import DataRef, load_data
@@ -76,6 +79,10 @@ class ExecutionRegime:
                              f"got {self.rate!r}")
         if self.kind in LOAD_KINDS and (self.score_units < 1 or self.passes < 1):
             raise ValueError("score_units and passes must be positive")
+        if self.sampled_from is not None and (self.kind != "offline"
+                                              or self.sampled_from <= len(self.units)):
+            raise ValueError("sampled_from marks an offline regime whose units are a sample of "
+                             "a larger unit list")
 
     @property
     def name(self) -> str:
@@ -146,17 +153,48 @@ def scored_regime(name) -> bool:
                                       or is_load_regime(name))
 
 
-def reference_key(name: str, row: str, comparison: str = "correctness") -> tuple:
+def per_prompt_reference(name: str, sampled: bool = False) -> str | None:
+    """The key under which a run stores the per-unit outputs a multi-unit regime is scored against,
+    or None for a regime that has none. The offline regimes of a run share one stack, over the
+    leading units they have in common; a sampled offline regime (`ExecutionRegime.sampled_from`)
+    runs other units, so it stores its own under its regime name."""
+    if name == "batched":
+        return "batched_perprompt"
+    if name.startswith("offline/"):
+        return f"offline_perprompt/{name.split('/', 1)[1]}" if sampled else "offline_perprompt"
+    return None
+
+
+def is_per_prompt_reference(key) -> bool:
+    """Whether an output or record key's first element names a per-unit reference stack."""
+    return isinstance(key, str) and (key in ("batched_perprompt", "offline_perprompt")
+                                     or key.startswith("offline_perprompt/"))
+
+
+def reference_key(name: str, row: str, comparison: str = "correctness", sampled: bool = False) -> tuple:
     """The reference output a candidate cell `(name, row)` is scored against. For correctness, a
     call that consumed several units at once (batched, offline) is scored against the reference's
     per-unit outputs, never its own multi-unit batch (left padding is part of what is checked);
-    everything else, and every equivalence comparison, against the same regime's output."""
+    everything else, and every equivalence comparison, against the same regime's output. `sampled`
+    says the regime ran a sample of its source (`per_prompt_reference`)."""
     if comparison == "correctness":
-        if name == "batched":
-            return ("batched_perprompt", row)
-        if name.startswith("offline/"):
-            return ("offline_perprompt", row)
+        reference = per_prompt_reference(name, sampled)
+        if reference is not None:
+            return (reference, row)
     return (name, row)
+
+
+def stratified(units: list, count: int) -> list:
+    """`count` of `units` with the length spread of the whole list: the units are ordered by
+    character length (ties by position) and every `len(units) // count`-th one is taken, starting
+    half a stride in, then returned in their original order. A pair unit's length is its first
+    prompt's. The same list and count always give the same units."""
+    if not 0 < count <= len(units):
+        raise ValueError(f"cannot sample {count} of {len(units)} units")
+    order = sorted(range(len(units)),
+                   key=lambda i: (len(units[i][0] if isinstance(units[i], tuple) else units[i]), i))
+    stride = len(units) // count
+    return [units[i] for i in sorted(order[stride // 2::stride][:count])]
 
 
 @dataclass
@@ -269,11 +307,18 @@ def spec_with_data(spec: CellConfig, ref) -> CellConfig:
             rebound.append(ExecutionRegime("batched", units[:16],
                                            data_knobs=dict(knobs), data_name=ref.name))
         elif w.kind in LOAD_KINDS:                    # a load pattern keeps its unit count
-            rebound.append(ExecutionRegime(w.kind, list(units[:len(w.units)]),
-                                           new_tokens=w.new_tokens, aggregate=w.aggregate,
-                                           data_knobs=dict(knobs), data_name=ref.name,
-                                           batch_size=w.batch_size, concurrency=w.concurrency,
-                                           rate=w.rate, score_units=w.score_units, passes=w.passes))
+            settings = dict(new_tokens=w.new_tokens, aggregate=w.aggregate, data_knobs=dict(knobs),
+                            data_name=ref.name, batch_size=w.batch_size, concurrency=w.concurrency,
+                            rate=w.rate, score_units=w.score_units, passes=w.passes)
+            if w.sampled_from is None:
+                rebound.append(ExecutionRegime(w.kind, list(units[:len(w.units)]), **settings))
+            else:                                     # the same sample size of the new source
+                pool = list(units[:w.sampled_from])
+                if len(pool) <= len(w.units):
+                    raise ValueError(f"data source {ref.name!r} holds {len(pool)} units, too few "
+                                     f"to sample {len(w.units)} from")
+                rebound.append(ExecutionRegime(w.kind, stratified(pool, len(w.units)),
+                                               sampled_from=len(pool), **settings))
         else:
             rebound.append(ExecutionRegime(w.kind, list(units), new_tokens=w.new_tokens,
                                            aggregate=w.aggregate,
@@ -353,10 +398,18 @@ class Regime:
 class Offline:
     """MLPerf Offline / `vllm bench throughput`: `units` units of the workload's
     batched regime's data issued as one sweep, `batch_size` units per call (None = every unit in
-    one call, the engine schedules them). One regime per entry of `batch_sizes`."""
+    one call, the engine schedules them). One regime per entry of `batch_sizes`. `max_calls` caps
+    the calls of a pass: a batch size that would need more runs `batch_size * max_calls` units,
+    the length-stratified sample of the `units` (`stratified`), so a small batch size costs a
+    bounded time over prompts with the length spread the larger ones see."""
     units: int
     batch_sizes: tuple = (None,)
     passes: int = 3
+    max_calls: int | None = None
+
+    def __post_init__(self):
+        if self.max_calls is not None and self.max_calls < 1:
+            raise ValueError("max_calls must be positive, or None for no cap")
 
 
 @dataclass(frozen=True)
@@ -486,6 +539,17 @@ def _resized(data, units):
     return DataRef(data.name, units) if isinstance(data, DataRef) else list(data)[:units]
 
 
+def _offline(units, batch_size, max_calls, **settings):
+    """An offline regime over `units` (a unit list or a DataRef), `batch_size` units per call: every
+    unit, or with `max_calls` set and more calls needed than that, the stratified sample of
+    `batch_size * max_calls` of them."""
+    regime = ExecutionRegime("offline", units, batch_size=batch_size, **settings)
+    pool = regime.units
+    if max_calls is None or batch_size is None or batch_size * max_calls >= len(pool):
+        return regime
+    return replace(regime, units=stratified(pool, batch_size * max_calls), sampled_from=len(pool))
+
+
 def _load_regimes(workload: Workload, load):
     """The regimes a load pattern derives from `workload`'s own regimes, and the reason for any it
     leaves out (None when there is none). A load the workload does not declare derives nothing.
@@ -514,8 +578,8 @@ def _load_regimes(workload: Workload, load):
             if len(sizes) < len(load.batch_sizes):
                 reason = ("this workload's cell reduces its whole unit list to one output, so "
                           "offline runs at B=1 only")
-        return [ExecutionRegime("offline", _resized(template.data, load.units), batch_size=b,
-                                new_tokens=template.new_tokens, passes=load.passes)
+        return [_offline(_resized(template.data, load.units), b, load.max_calls,
+                         new_tokens=template.new_tokens, passes=load.passes)
                 for b in sizes], reason
     if single is None:
         return [], f"{kind} needs a single-unit interactive or generation regime"
