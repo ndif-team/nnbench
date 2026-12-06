@@ -67,7 +67,7 @@ class InterpEngineBackend(Backend):
         issued concurrently on the facade's loop and checked for full `new_tokens` completion."""
         from .cells import _ids, _next_tokens
 
-        return _next_tokens(model, _ids(model, units), max_tokens=new_tokens)
+        return _next_tokens(model, _ids(model, prompts_of(units)), max_tokens=new_tokens)
 
     def collective_rpc(self, model, method, args=()):
         """`AsyncLLM.collective_rpc` of the engine interp-engine builds, one result per rank: the

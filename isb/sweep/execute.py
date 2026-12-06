@@ -36,6 +36,7 @@ from ..perf.core import returned_bytes
 from ..perf.timing import time_cell
 from ..perf.worker_memory import WorkerMemory, allow_callable_rpc, requested as worker_memory_requested
 from ..jobs.schema import latency_ratio, measured
+from ..jobs.worker import timed_lock
 from ..runfile import save_run
 from ..runs import RunConfig, cell_interface, make_backend, resolve_provenance, spec_coordinates
 from ..sweep.guards import compute_effect_size
@@ -359,36 +360,38 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
         return call, functools.partial(call.prepare, be, model)
 
     base = plain = None
-    if timed:
-        baseline = meta[("__baseline__", name)] = {}
-        try:
-            _, prepare = bound(spec.baseline.params, baseline)
-            base = _measure(spec, regime, be, model, prepare)[0]
-            baseline.update(base)
-            _success(baseline)
-        except Exception as e:
-            _failure(baseline, e)
-        plain = _plain(spec, regime, be, model, meta.setdefault(("__vanilla__", name), {}))
-
     timed_cases = []
-    for label, params, alternative in _cases(spec, iface):
-        key = (name, label)
-        case = meta[key] = dict(deepcopy(alternative) or {})
-        try:
-            call, prepare = bound(params, case)
-            case["timed_output"] = "result" if call.checks else "check"
+    # the timed calls hold the host's timed-run lock; the untimed calls below run outside it
+    with timed_lock() if timed else contextlib.nullcontext():
+        if timed:
+            baseline = meta[("__baseline__", name)] = {}
+            try:
+                _, prepare = bound(spec.baseline.params, baseline)
+                base = _measure(spec, regime, be, model, prepare)[0]
+                baseline.update(base)
+                _success(baseline)
+            except Exception as e:
+                _failure(baseline, e)
+            plain = _plain(spec, regime, be, model, meta.setdefault(("__vanilla__", name), {}))
+
+        for label, params, alternative in _cases(spec, iface):
+            key = (name, label)
+            case = meta[key] = dict(deepcopy(alternative) or {})
+            try:
+                call, prepare = bound(params, case)
+                case["timed_output"] = "result" if call.checks else "check"
+                out = None
+                if timed:
+                    timing, out = _measure(spec, regime, be, model, prepare)
+                    case.update(timing, overhead_vs_baseline=latency_ratio(timing, base),
+                                overhead_vs_vanilla=latency_ratio(timing, plain),
+                                returned_bytes=_call_bytes(regime, out))
+            except Exception as e:          # isolated: engine survives, later cells run
+                _failure(case, e)
+                continue
+            # a separate timed result is kept for its timed check; the others need nothing kept
+            timed_cases.append((key, case, call, alternative, out if call.checks else None))
             out = None
-            if timed:
-                timing, out = _measure(spec, regime, be, model, prepare)
-                case.update(timing, overhead_vs_baseline=latency_ratio(timing, base),
-                            overhead_vs_vanilla=latency_ratio(timing, plain),
-                            returned_bytes=_call_bytes(regime, out))
-        except Exception as e:              # isolated: engine survives, later cells run
-            _failure(case, e)
-            continue
-        # a separate timed result is kept for its timed check; the others need nothing kept
-        timed_cases.append((key, case, call, alternative, out if call.checks else None))
-        out = None
 
     # the per-unit stack this regime is scored against: every unit of a batch, or the leading
     # scored units of an offline sweep, which the run's unsampled offline regimes share

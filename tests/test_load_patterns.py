@@ -684,3 +684,31 @@ def test_token_times_are_summarized_only_when_a_request_reports_them():
     result, _ = run_offline(decode, [[0, 1]], passes=1, keep=1)
     assert len(result.ttft_ms) == len(result.tpot_ms) == 2
     assert result.ttft_ms[0] >= 2.0 and 1.5 <= result.tpot_ms[0] <= 50.0
+
+
+def test_the_timed_lock_covers_a_regimes_timed_calls_and_not_its_check_calls(tmp_path, monkeypatch):
+    import contextlib
+
+    held = []
+
+    @contextlib.contextmanager
+    def lock():
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.pop()
+
+    class _HeldAtCall(list):
+        def append(self, units):
+            super().append(bool(held))
+
+    monkeypatch.setattr(execute_mod, "timed_lock", lock)
+    backend = _Backend()
+    backend.calls = _HeldAtCall()
+    spec = _spec()
+    spec.regimes = spec.regimes[:1]
+    _execute(tmp_path, "ref", "transformers", backend, spec=spec)
+    assert not held and backend.calls[0] is True and backend.calls[-1] is False
+    timed = backend.calls.index(False)              # every timed call first, under the lock
+    assert timed > 0 and not any(backend.calls[timed:])

@@ -54,6 +54,9 @@ def is_equivalent(metrics: dict, top1_thresh: float = 0.9, tv_tol: float = 0.05)
     )
 
 
+REDUCE_CHUNK = 4_000_000
+
+
 def compare_tensors(ref, got, *, atol: float = 1e-4) -> dict:
     """Compare non-logit raw tensors (hidden states, attribution scores, Jacobians) by cosine
     similarity, relative L2 distance and max absolute difference. Unlike logits, a uniform additive
@@ -66,28 +69,37 @@ def compare_tensors(ref, got, *, atol: float = 1e-4) -> dict:
     }
     if ref is None or got is None:
         return miss
-    r = ref.float()
-    g = got.float()
+    r = ref
+    g = got
     if r.shape != g.shape and r.squeeze().shape == g.squeeze().shape:
         r, g = r.squeeze(), g.squeeze()
     if tuple(r.shape) != tuple(g.shape):
         return {**miss, "has_ref": True}
-    if not bool(torch.isfinite(r).all() and torch.isfinite(g).all()):
-        return {**miss, "shape_match": True, "has_ref": True}
 
     rf = r.reshape(-1)
     gf = g.reshape(-1)
-    diff = rf - gf
-    max_abs = diff.abs().max().item() if diff.numel() else 0.0
-    ref_norm = rf.norm().item()
-    got_norm = gf.norm().item()
-    if ref_norm <= atol and got_norm <= atol:
-        cos_sim = 1.0
+    dot = ref_sq = got_sq = diff_sq = max_abs = 0.0
+    for start in range(0, rf.numel(), REDUCE_CHUNK):
+        a = rf[start:start + REDUCE_CHUNK].double()
+        b = gf[start:start + REDUCE_CHUNK].double()
+        if not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
+            return {**miss, "shape_match": True, "has_ref": True}
+        diff = a - b
+        dot += torch.dot(a, b).item()
+        ref_sq += torch.dot(a, a).item()
+        got_sq += torch.dot(b, b).item()
+        diff_sq += torch.dot(diff, diff).item()
+        max_abs = max(max_abs, diff.abs().max().item())
+    ref_norm = ref_sq ** 0.5
+    got_norm = got_sq ** 0.5
+    if max_abs == 0.0 or (ref_norm <= atol and got_norm <= atol):
+        cos_sim = 1.0                    # the same tensor is exactly 1, whatever the norms round to
         rel_l2 = 0.0
     else:
+        # the product of the norms: the product of the squared sums overflows float64 above 1e154
         denom = max(ref_norm * got_norm, 1e-30)
-        cos_sim = float(torch.dot(rf, gf).item() / denom)
-        rel_l2 = float(diff.norm().item() / max(ref_norm, atol))
+        cos_sim = min(1.0, max(-1.0, dot / denom))
+        rel_l2 = float(diff_sq ** 0.5 / max(ref_norm, atol))
     return {
         "shape_match": True, "cosine_sim": cos_sim, "rel_l2": rel_l2,
         "max_abs": max_abs, "has_ref": True,

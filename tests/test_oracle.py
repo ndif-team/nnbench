@@ -125,6 +125,42 @@ def test_raw_tensor_oracle_rejects_uniform_shift_and_rescaling():
         assert check_for(method)(ref, bf16_copy, {})[0]
 
 
+def test_raw_tensor_metrics_are_summed_in_float64_over_chunks(monkeypatch):
+    """A large tensor compared with itself has cosine exactly 1 and never above, a float32 sum's
+    drift; the chunked sums equal the one-pass float64 ones, and the edge cases stand."""
+    from isb.oracle import equivalence
+
+    big = torch.randn(3_000_000, generator=torch.Generator().manual_seed(0)) * 40 + 7
+    same = compare_tensors(big, big.clone())
+    assert same["cosine_sim"] == 1.0 and same["rel_l2"] == 0.0 and same["max_abs"] == 0.0
+    # 1e100 squared and summed is past the root of the float64 range: the norms still multiply
+    huge = torch.tensor([1e100, -2e100, 3e100], dtype=torch.float64)
+    near = compare_tensors(huge, huge * torch.tensor([1.0, 1.0, 1.01], dtype=torch.float64))
+    assert 0.999 < near["cosine_sim"] <= 1.0 and 0 < near["rel_l2"] < 0.01
+    assert abs(compare_tensors(huge, -huge)["cosine_sim"] + 1.0) < 1e-12
+    assert compare_tensors(huge, huge.clone())["cosine_sim"] == 1.0
+    monkeypatch.setattr(equivalence, "REDUCE_CHUNK", 1000)       # 9 slices, the last one short
+    ref = torch.randn(4, 2001, generator=torch.Generator().manual_seed(1))
+    got = ref + 0.01 * torch.randn(4, 2001, generator=torch.Generator().manual_seed(2))
+    metrics = compare_tensors(ref.bfloat16(), got)
+    r, g = ref.bfloat16().double().reshape(-1), got.double().reshape(-1)
+    assert abs(metrics["cosine_sim"] - float(r @ g / (r.norm() * g.norm()))) < 1e-12
+    assert metrics["cosine_sim"] <= 1.0
+    assert abs(metrics["rel_l2"] - float((r - g).norm() / r.norm())) < 1e-12
+    assert metrics["max_abs"] == float((r - g).abs().max())
+    assert compare_tensors(ref.unsqueeze(0), ref)["shape_match"]                # squeezed alike
+    assert not compare_tensors(ref, ref[:2])["shape_match"]
+    late_nan = ref.clone()
+    late_nan[-1, -1] = float("nan")                                             # in the last slice
+    bad = compare_tensors(ref, late_nan)
+    assert bad["shape_match"] and bad["cosine_sim"] == 0.0 and bad["max_abs"] == float("inf")
+    zero = compare_tensors(torch.zeros(5), torch.zeros(5))
+    assert (zero["cosine_sim"], zero["rel_l2"], zero["max_abs"]) == (1.0, 0.0, 0.0)
+    empty = compare_tensors(torch.zeros(0, 3), torch.zeros(0, 3))
+    assert empty["shape_match"] and empty["cosine_sim"] == 1.0 and empty["max_abs"] == 0.0
+    assert not compare_tensors(None, ref)["has_ref"]
+
+
 def _run_all():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

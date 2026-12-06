@@ -1,6 +1,7 @@
 """Shared nnsight experiment worker; backend directories supply their own constructors."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import random
@@ -11,6 +12,26 @@ from pathlib import Path
 from .contract import check_experiment, expected_cells, file_digest, restore_spec, write_json
 from .schema import WIRE_VERSION
 from .session import LOAD_END, SESSION_VERSION, merge_requirements, slot_begin, slot_end  # noqa: F401
+
+
+@contextlib.contextmanager
+def timed_lock():
+    """Hold the host's timed-run lock for the block: an exclusive `flock` on the file
+    ISB_TIMED_LOCK names, which every job of the host mounts, so the timed calls of two jobs never
+    overlap. Released when the block ends, however it ends. No lock is taken when the variable is
+    unset or empty, or on a rank other than 0 (the ranks of one job run in lockstep)."""
+    path = os.environ.get("ISB_TIMED_LOCK")
+    if not path or int(os.environ.get("RANK", "0")) > 0:
+        yield
+        return
+    import fcntl
+
+    with open(path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def main(create_backend, job=Path("/job"), output=Path("/output")):
