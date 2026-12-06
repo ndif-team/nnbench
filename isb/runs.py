@@ -243,8 +243,8 @@ def _validate_coordinates(c):
                 or regime["data"] is not None and not isinstance(regime["data"], str)):
             raise ValueError("invalid coordinate regime settings")
         load = regime.get("load")
-        # an offline regime that ran a sample of its source also records `sampled_from`
-        optional = {"sampled_from"} if regime["kind"] == "offline" else set()
+        # a load regime that ran a sample of its source also records `sampled_from`
+        optional = {"sampled_from"} if kind.load else set()
         if load is not None and (not isinstance(load, dict) or not kind.load
                                  or set(load) - optional != set(kind.load)):
             raise ValueError("invalid coordinate load settings")
