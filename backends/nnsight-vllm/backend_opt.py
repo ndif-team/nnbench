@@ -27,8 +27,9 @@ import tempfile
 import threading
 
 from isb.backends.base import prompts_of
-from isb.backends.vllm_async import VLLMAsyncBackend
+from isb.backends.vllm_async import VLLMAsyncBackend, clock_engine
 from isb.backends.vllm_sync import VLLMSyncBackend
+from isb.perf.load import record_engine_stats
 from isb.jobs.session import spec_taps
 from isb.runs import EngineConfig, RunConfig
 
@@ -64,6 +65,8 @@ class _OptEditMixin:
             kw["taps"] = list(self.taps)
         if self.has_export_store:
             kw["export_dir"] = self.export_dir
+        if mode == "async":
+            kw.setdefault("disable_log_stats", True)
         return VLLM(repo, mode=mode, dispatch=True,
                     gpu_memory_utilization=self.gpu_memory_utilization, **kw)
 
@@ -114,19 +117,25 @@ class NnsightOptBackend(_OptEditMixin, VLLMSyncBackend):
             self._edit = None
             handle.clear()
 
+    def _finish(self, result):
+        record_engine_stats(result)     # the blocking engine's own token times, where it keeps them
+        return result
+
     def run_edit(self, model, prompts, *, max_tokens=1, tokens=False):
         """One plain request per prompt in one `generate` call, each running the installed edit,
         or none when no edit is installed; returns each request's saves in prompt order, or with
         `tokens` the ids each request generated, `[B, max_tokens]` (a plain `generate` returns
         vLLM's request outputs, nnsight 0.8.1 and 0.8.2 `VLLM._generate`)."""
-        outputs = model.generate(list(prompts), max_tokens=max_tokens, min_tokens=max_tokens,
-                                 temperature=0.0, top_p=1, edits=[EDIT] if self._edit else [])
+        outputs = self._finish(model.generate(
+            list(prompts), max_tokens=max_tokens, min_tokens=max_tokens,
+            temperature=0.0, top_p=1, edits=[EDIT] if self._edit else []))
         return self._format_outputs(outputs, tokens=tokens)
 
     def plain(self, model, units, *, new_tokens=1):
         """Plain requests with no edit selected (named edits run only when asked for)."""
-        model.generate(prompts_of(units), max_tokens=new_tokens, min_tokens=new_tokens,
-                       temperature=0.0, top_p=1, edits=[])
+        self._finish(model.generate(
+            prompts_of(units), max_tokens=new_tokens, min_tokens=new_tokens,
+            temperature=0.0, top_p=1, edits=[]))
 
 
 class NnsightOptAsyncBackend(_OptEditMixin, VLLMAsyncBackend):
@@ -157,7 +166,7 @@ class NnsightOptAsyncBackend(_OptEditMixin, VLLMAsyncBackend):
         return state
 
     def load(self, repo: str):
-        return self._load_vllm(repo, mode="async")
+        return clock_engine(self._load_vllm(repo, mode="async"))
 
     def clear_edit(self) -> None:
         with self.edit_lock:

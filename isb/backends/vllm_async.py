@@ -9,8 +9,34 @@ from __future__ import annotations
 
 import contextlib
 
+from ..perf.load import TokenClock
 from .base import prompts_of
 from .vllm_base import VLLMBackend
+
+
+def clock_engine(model):
+    """Report the token times of every generating request nnsight's AsyncLLM serves: its
+    `generate`, the one stream a trace, an installed edit and a plain request all go through
+    (nnsight modeling/vllm: `AsyncVLLMBackend`, `VLLM._generate_async`), is wrapped on the engine
+    object to time the outputs it yields, whose `token_ids` are cumulative. Returns `model`."""
+    engine = model.vllm_entrypoint
+    generate = engine.generate
+
+    async def clocked(prompt, sampling_params, request_id, **kwargs):
+        clock = TokenClock() if (sampling_params.max_tokens or 0) > 1 else None
+        stream = generate(prompt, sampling_params, request_id, **kwargs)
+        try:
+            async for output in stream:
+                if clock is not None:
+                    clock.seen(len(output.outputs[0].token_ids))
+                yield output
+        finally:
+            await stream.aclose()       # a consumer that stops early still ends the engine's stream
+        if clock is not None:
+            clock.finish()
+
+    engine.generate = clocked
+    return model
 
 _SAMPLING = {"temperature": 0.0, "top_p": 1, "max_tokens": 1}
 
@@ -92,8 +118,9 @@ class VLLMAsyncBackend(VLLMBackend):
         kw = self._engine_kwargs()
         if self.tensor_parallel_size > 1:
             kw["tensor_parallel_size"] = self.tensor_parallel_size
-        return VLLM(repo, mode="async", dispatch=True,
-                    gpu_memory_utilization=self.gpu_memory_utilization, **kw)
+        # no per-step stats logging, as vLLM's `LLM` and the other systems' AsyncLLM engines
+        return clock_engine(VLLM(repo, mode="async", dispatch=True, disable_log_stats=True,
+                                 gpu_memory_utilization=self.gpu_memory_utilization, **kw))
 
     @staticmethod
     async def _finished(tracer):

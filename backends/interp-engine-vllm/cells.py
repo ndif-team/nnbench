@@ -37,6 +37,7 @@ from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import resolve_token
 from isb.data import locate
+from isb.perf.load import TokenClock
 
 
 # Whether the installed release has `steer()` blocks, `NormScaledAddSpec` and `capture(rows=)`.
@@ -210,8 +211,15 @@ def _direction(model, token_id):
 
 
 async def _token_ids(steps):
-    """The ids of a `generate_steps` stream's GenSteps, in order."""
-    return [step.token_id async for step in steps]
+    """The ids of a `generate_steps` stream's GenSteps, in order. A stream of more than one step is
+    a generation, whose token times are reported from the steps' arrival (`TokenClock`)."""
+    clock, ids = TokenClock(), []
+    async for step in steps:
+        ids.append(step.token_id)
+        clock.seen(len(ids))
+    if len(ids) > 1:
+        clock.finish()
+    return ids
 
 
 def _token_table(seqs, max_tokens):

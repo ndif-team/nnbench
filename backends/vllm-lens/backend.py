@@ -14,6 +14,7 @@ from importlib import metadata
 
 from isb.backends.base import Backend, config_layer_count, prompts_of
 from isb.jobs.worker import merge_requirements, options
+from isb.perf.load import TokenClock, record_engine_stats
 from isb.runs import EngineConfig, RunConfig
 
 
@@ -80,10 +81,10 @@ class VLLMLensBackend(Backend):
         from vllm import SamplingParams
 
         clear_persistent_hooks(model)
-        model.llm.generate(prompts_of(units),
-                           SamplingParams(max_tokens=new_tokens, min_tokens=new_tokens,
-                                          temperature=0.0, top_p=1.0),
-                           use_tqdm=False)
+        record_engine_stats(model.llm.generate(
+            prompts_of(units),
+            SamplingParams(max_tokens=new_tokens, min_tokens=new_tokens, temperature=0.0, top_p=1.0),
+            use_tqdm=False))
 
     def between_calls(self, model) -> None:
         super().between_calls(model)
@@ -155,8 +156,13 @@ class AsyncRequests:
             params = [params.clone() for _ in prompts]
 
         async def one(prompt, request_params):
+            # a generation's token times, from the outputs the engine streams (cumulative ids)
+            clock = TokenClock() if (request_params.max_tokens or 0) > 1 else None
             async for out in self.engine.generate(prompt, request_params, uuid.uuid4().hex):
-                pass
+                if clock is not None:
+                    clock.seen(len(out.outputs[0].token_ids))
+            if clock is not None:
+                clock.finish()
             return out
 
         return self._gather([one(prompt, p) for prompt, p in zip(prompts, params)])

@@ -36,6 +36,7 @@ from isb.methodologies.jacobian_lens import load_fitted, orthogonal
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
 from isb.data import locate
+from isb.perf.load import record_engine_stats
 
 from .backend import clear_persistent_hooks
 
@@ -105,6 +106,7 @@ def _hooked(model, prompts, fns, layers, *, max_tokens=1, extra=None):
 
     sampling = params(fns[0]) if all(fn is fns[0] for fn in fns) else [params(fn) for fn in fns]
     outs = model.llm.generate(list(prompts), sampling, use_tqdm=False)
+    record_engine_stats(outs)
     return [out.hook_results["0"] for out in outs]
 
 
@@ -257,6 +259,7 @@ def _generated_tokens(model, prompts, extra=None, *, new_tokens=1, keep_persiste
 
     sampling = [params(args) for args in extra] if isinstance(extra, list) else params(extra)
     outs = model.llm.generate(list(prompts), sampling, use_tqdm=False)
+    record_engine_stats(outs)
     return torch.tensor([list(out.outputs[0].token_ids) for out in outs])
 
 
@@ -601,7 +604,9 @@ def _captured(model, prompts, layers, max_tokens, export):
     clear_persistent_hooks(model)
     extra = {"output_residual_stream": sorted(set(layers))} if export else None
     params = SamplingParams(max_tokens=max_tokens, min_tokens=max_tokens, **_GREEDY, extra_args=extra)
-    return model.llm.generate(list(prompts), params, use_tqdm=False)
+    outs = model.llm.generate(list(prompts), params, use_tqdm=False)
+    record_engine_stats(outs)
+    return outs
 
 
 @cell("activation_harvest", family="*", backend="vllm_lens")

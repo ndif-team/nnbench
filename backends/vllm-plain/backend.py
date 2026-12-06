@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from isb.backends.base import Backend, prompts_of
 from isb.jobs.worker import merge_requirements, options
+from isb.perf.load import TokenClock
 from isb.runs import EngineConfig, RunConfig
 
 
@@ -103,8 +104,13 @@ class PlainVLLMBackend(Backend):
                                 top_p=1.0)
 
         async def one(prompt):
-            async for _ in model.llm.generate(prompt, params, uuid.uuid4().hex):
-                pass
+            # a generation's token times, from the outputs the engine streams (cumulative ids)
+            clock = TokenClock() if new_tokens > 1 else None
+            async for output in model.llm.generate(prompt, params, uuid.uuid4().hex):
+                if clock is not None:
+                    clock.seen(len(output.outputs[0].token_ids))
+            if clock is not None:
+                clock.finish()
 
         self._gather([one(prompt) for prompt in prompts_of(units)])
 
