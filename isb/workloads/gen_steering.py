@@ -8,7 +8,7 @@ Baseline = alpha=0 (no write, same decode loop) -> overhead isolates the steerin
 the generation regime; effect-size = TV(alpha=0, alpha=6) per step on the control.
 """
 from ..data import DataRef
-from ..sweep.spec import Depth, Effect, Regime, Row, Workload
+from ..sweep.spec import Depth, Effect, FirstLayers, Regime, Row, Workload
 
 _ROME = {"target": " Rome"}
 _HALF = Depth(1 / 2)
@@ -27,4 +27,30 @@ gen_steering = Workload(
     load_patterns=("offline", "concurrent", "open"),
     effect=Effect(baseline={**_ROME, "alpha": 0.0, "layer": _HALF},
                   perturbed=(Row("alpha 6", {**_ROME, "alpha": 6.0, "layer": _HALF}),)),
+)
+
+
+# How the per-step write's cost grows with the number of layers written: the steer at each of the
+# first k layers at every step of a 64-token decode, for k of 1, 4, 16 and every layer below the
+# final (readout) layer. Each layer adds `alpha / k` times each token's own norm there, the live
+# norm-relative write every system under comparison has. Baseline and effect check sit at the
+# first layer, which every row steers.
+_FIRST = FirstLayers(count=1)
+_LIVE = {**_ROME, "scale_by": "token_norm"}
+gen_steering_layers = Workload(
+    name="gen_steering_layers", methodology="gen_steering",
+    rows=tuple(
+        Row(f"add toward ' Rome' at {where}, every step, scaled by each token's norm",
+            {**_LIVE, "alpha": 6.0, "layers": layers})
+        for where, layers in (
+            ("the first layer", FirstLayers(count=1, below_final=True)),
+            ("each of the first 4 layers", FirstLayers(count=4, below_final=True)),
+            ("each of the first 16 layers", FirstLayers(count=16, below_final=True)),
+            ("every layer below the final layer", FirstLayers(1.0, below_final=True)))),
+    regimes=(Regime("generation", DataRef("counterfact", 32), new_tokens=64),),
+    baseline={**_LIVE, "alpha": 0.0, "layers": _FIRST},
+    load_patterns=("offline",),
+    effect=Effect(baseline={**_LIVE, "alpha": 0.0, "layers": _FIRST},
+                  perturbed=(Row("alpha 6 at the first layer",
+                                 {**_LIVE, "alpha": 6.0, "layers": _FIRST}),)),
 )

@@ -53,3 +53,9 @@ configs:
   0-8-2/opt/taps: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto}}
   0-8-2/opt/taps/tp2: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 2}, gpus: 2}
   0-8-2/opt/taps/tp4: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, tensor_parallel_size: 4}, gpus: 4}
+  0-8-2/opt/async: {image: 0-8-2, options: {<<: *base, mode: opt, drive: async}}
+  0-8-2/opt/async/tp2: {image: 0-8-2, options: {<<: *base, mode: opt, drive: async, tensor_parallel_size: 2}, gpus: 2}
+  0-8-2/opt/async/tp4: {image: 0-8-2, options: {<<: *base, mode: opt, drive: async, tensor_parallel_size: 4}, gpus: 4}
+  0-8-2/opt/taps/async: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, drive: async}}
+  0-8-2/opt/taps/async/tp2: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, drive: async, tensor_parallel_size: 2}, gpus: 2}
+  0-8-2/opt/taps/async/tp4: {image: 0-8-2, options: {<<: *base, mode: opt, taps: auto, drive: async, tensor_parallel_size: 4}, gpus: 4}

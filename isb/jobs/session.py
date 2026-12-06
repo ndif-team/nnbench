@@ -71,6 +71,9 @@ def spec_taps(spec):
                                        for i in _listed(p)], n)
     if spec.methodology == "activation_patching":
         return _layer_outputs(blocks, [p["layer"] for p in params if "layer" in p], n)
+    if spec.methodology == "conditional_gen_monitor":
+        return _layer_outputs(blocks, [i for p in params if p.get("monitor", True)
+                                       for i in (p["probe_layer"], p["layer"])], n)
     if spec.methodology == "ablation":
         sub = {"mlp": m.mlp_name, "attn": m.attn_name}
         if m.mixer:

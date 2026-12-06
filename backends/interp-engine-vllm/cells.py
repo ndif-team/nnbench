@@ -253,6 +253,14 @@ def _next_tokens(model, ids, specs=None, masks=None, *, max_tokens=1):
         for row, spec, mask in zip(ids, specs, masks)]), max_tokens)
 
 
+def _split(layer, alpha):
+    """`(layers, strength, max_fraction)` of a steer of `alpha` at `layer`, or split evenly over a
+    list of layers."""
+    layers = [layer] if isinstance(layer, int) else list(layer)
+    strength = float(alpha) / len(layers)
+    return layers, strength, 2.0 * abs(strength)
+
+
 @contextlib.contextmanager
 def _lens_steer(model, ids, *, layer, direction, alpha):
     """interp-engine's live norm-relative write on the requests issued inside the block; yields
@@ -263,18 +271,19 @@ def _lens_steer(model, ids, *, layer, direction, alpha):
     writes generated positions and masks none; vllm_capture/steering.py,
     `_modify_norm_scaled_add`), so a request carries nothing; on 1.12.0 it is each request's
     `lens_intervention` 'steer' op with steer_generated (vllm_capture/lens/intervene.py), the form
-    1.13 deprecates."""
-    strength, cap = float(alpha), 2.0 * abs(float(alpha))
+    1.13 deprecates. `layer` is one layer or a list of them, each given `alpha / len(layer)`
+    (`SteeringSpec.layers`, written at `resid_post`)."""
+    layers, strength, cap = _split(layer, alpha)
     if _BLOCKS:
-        from interp_engine import NormScaledAddSpec, SteeringSpec, steer
+        from interp_engine import LayerSteeringSpec, NormScaledAddSpec, SteeringSpec, steer
 
-        spec = SteeringSpec.at(f"resid_post.{layer}", NormScaledAddSpec(
-            vector=direction, strength=strength, max_fraction=cap))
+        spec = SteeringSpec(layers={i: LayerSteeringSpec(operations=[NormScaledAddSpec(
+            vector=direction, strength=strength, max_fraction=cap)]) for i in layers})
         with steer(model.engine.model, spec):
             yield [{} for _ in ids]
         return
-    specs = [{"op": "steer", "layer": layer, "delta": direction.tolist(), "strength": strength,
-              "max_fraction": cap}]
+    specs = [{"op": "steer", "layer": i, "delta": direction.tolist(), "strength": strength,
+              "max_fraction": cap} for i in layers]
     yield [{"lens_intervention": {"specs": specs, "steer_generated": True, "skip_positions": [],
                                   "prompt_len": len(row)}} for row in ids]
 
@@ -360,12 +369,14 @@ def steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, scale_b
 
 @cell("gen_steering", family="*", backend="interp_engine")
 def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
-                 scale_by="mean_norm", check=False):
+                 scale_by="mean_norm", layers=None, check=False):
     """The lens's norm-scaled steer (`_lens_steer`) over a greedy generation of `new_tokens` per
     prompt: a timed call returns the generated tokens `[new_tokens, B, 1]`, a check call each
     step's next-token logits `[new_tokens, B, vocab]`. At `alpha=0` the requests carry no steer
-    whatever the scale. A strength from the mean norm is unsupported."""
-    layer = layer % model.n_layers
+    whatever the scale. A strength from the mean norm is unsupported. `layers` replaces `layer`:
+    each listed layer is steered, `alpha / len(layers)` each."""
+    layer = (layer % model.n_layers if layers is None
+             else [i % model.n_layers for i in layers])
     ids = _ids(model, units)
     if alpha == 0:
         if check:
@@ -466,28 +477,35 @@ def activation_harvest(be, model, m, units, *, layer=None, layers=None, export=T
 
 
 @cell("gen_capture", family="*", backend="interp_engine")
-def gen_capture(be, model, m, units, *, layer, new_tokens, export=True):
+def gen_capture(be, model, m, units, *, new_tokens, layer=None, layers=None, export=True):
     """`capture_generation` returns the point at prompt and generated positions,
     [prompt_len + generated_len - 1, d_model] on CPU (`protocol.py`); the rows from the last prompt
-    token on are the newest position of each decode step, returned as [new_tokens, B, d_model].
-    `export=False` is the same greedy decode with no capture and returns the engine's tokens
-    `[new_tokens, B, 1]` (`generate_steps`)."""
+    token on are the newest position of each decode step, returned as [new_tokens, B, d_model], or
+    for `layers` (one request captures every listed point) [new_tokens, B, len(layers), d_model].
+    `capture_generation` builds its own `SamplingParams(max_tokens, temperature, seed)` and takes
+    no `min_tokens` or `ignore_eos` (vllm_backend.py, 1.14.3), so a prompt that reaches EOS early
+    has fewer rows than steps; the call refuses it rather than pad the decode. `export=False` is the
+    same greedy decode with no capture and returns the engine's tokens `[new_tokens, B, 1]`
+    (`generate_steps`, held to its length with `stop_at_eos=False`)."""
     ids = _ids(model, units)
     engine = model.engine.model
     if not export:
         return _steps_first(_next_tokens(model, ids, max_tokens=new_tokens))
     from interp_engine import to_address
 
-    point = f"resid_post.{layer % model.n_layers}"
-    results = _gather(model, [engine.capture_generation(row, [point], max_tokens=new_tokens,
+    points = [f"resid_post.{i % model.n_layers}" for i in ([layer] if layers is None else layers)]
+    results = _gather(model, [engine.capture_generation(row, points, max_tokens=new_tokens,
                                                         temperature=0.0) for row in ids])
     rows = []
     for row, (_, acts) in zip(ids, results):
-        steps = acts[to_address(point)][len(row) - 1:]
-        if len(steps) != new_tokens:     # an early EOS shortens the decode
-            raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}")
-        rows.append(steps)
-    return torch.stack(rows, dim=1)                                           # [new_tokens, B, d_model]
+        steps = torch.stack([acts[to_address(p)][len(row) - 1:] for p in points], dim=1)
+        if len(steps) != new_tokens:
+            raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}: the "
+                               f"request stopped at EOS, and capture_generation takes no "
+                               f"min_tokens or ignore_eos to hold it to its length")
+        rows.append(steps)                                                    # [new_tokens, K, d_model]
+    out = torch.stack(rows, dim=1)                                            # [new_tokens, B, K, d_model]
+    return out if layers is not None else out[:, :, 0]
 
 
 @cell("gen_patching", family="*", backend="interp_engine")

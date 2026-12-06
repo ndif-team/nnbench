@@ -187,7 +187,7 @@ PROTOCOLS: dict[str, InterventionSpec] = {
         components=("block_output", "lm_head"), operations=("read", "write"),
         mechanisms=("add_scaled",), position_frames=("prompt", "generated"),
         capabilities=("full_logits", "generate"), extensions=("decode_step_write",),
-        semantic_params=("layer", "target", "alpha", "new_tokens", "scale_by"),
+        semantic_params=("layer", "layers", "target", "alpha", "new_tokens", "scale_by"),
         realization_params=("bound", "residual"),
     ),
     "attention_pattern": _p(
@@ -227,11 +227,21 @@ PROTOCOLS: dict[str, InterventionSpec] = {
         components=("block_output",), operations=("read",), extensions=("activation_export",),
         semantic_params=("layers",), realization_params=("residual",),
     ),
+    "conditional_gen_monitor": _p(
+        write_components=("block_output",),
+        components=("block_output", "lm_head"), operations=("read", "write"),
+        mechanisms=("add_scaled",), position_frames=("prompt", "generated"),
+        capabilities=("full_logits", "generate"), extensions=("decode_step_write",),
+        semantic_params=("probe_layer", "layer", "target", "alpha", "new_tokens", "monitor",
+                         "trigger_rate", "calibrate_on", "condition"),
+        realization_params=("bound", "residual"),
+    ),
     "gen_capture": _p(
         components=("block_output", "lm_head"), operations=("read",),
         position_frames=("prompt", "generated"), capabilities=("full_logits", "generate"),
         extensions=("activation_export",),
-        semantic_params=("layer", "export", "new_tokens"), realization_params=("bound", "residual"),
+        semantic_params=("layer", "layers", "export", "new_tokens"),
+        realization_params=("bound", "residual"),
     ),
 }
 

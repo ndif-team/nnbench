@@ -87,6 +87,15 @@ def _gen_steering(params, *, template, family):
     return template
 
 
+@case_description("conditional_gen_monitor", template=PROTOCOLS["conditional_gen_monitor"])
+def _conditional_gen_monitor(params, *, template, family):
+    if "monitor" not in params:
+        return None
+    if not params["monitor"]:
+        return _without_write(template, components=("lm_head",))
+    return template
+
+
 @case_description("activation_patching", template=PROTOCOLS["activation_patching"])
 def _activation_patching(params, *, template, family):
     if "patch" not in params:

@@ -20,7 +20,9 @@ class Entry:
     Concurrent / Open) derived from each workload's own regimes, for the workloads
     that declare the pattern. `split_rows` runs each row as a case of its own, so each row gets
     its own job and engine: a system that builds its engine from the locations a case touches
-    (nnsight's `taps`) then serves exactly that row's."""
+    (nnsight's `taps`) then serves exactly that row's. `labels` keeps only the rows with those
+    labels, each of which some workload of the entry must have; `new_tokens` sets the decode length
+    of every generation regime."""
     workloads: tuple
     models: tuple
     size: int | None = None
@@ -28,6 +30,8 @@ class Entry:
     regimes: tuple | None = None
     loads: tuple = ()
     split_rows: bool = False
+    labels: tuple | None = None
+    new_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -44,7 +48,8 @@ class Suite:
 _SMALL = ("logit_lens", "jacobian_lens", "steering", "gen_steering", "activation_patching",
           "gen_patching", "ablation", "attention_pattern", "attribution_patching", "das",
           "jacobian_collect", "activation_harvest", "gen_capture", "residual_readout",
-          "steering_layers", "activation_harvest_layers")
+          "steering_layers", "activation_harvest_layers", "conditional_gen_monitor",
+          "logit_lens_layers", "gen_steering_layers", "gen_readout_layers")
 _NNSIGHT = ("nnsight-hf/default", "nnsight-vllm/default")
 # Plain vLLM at each release a system under comparison runs (vllm-lens and vllm-hook 0.19.1,
 # TransformerLens 0.20.2, nnsight 0.8.1 0.27.1, interp-engine 0.28.0), compiled and eager.
@@ -251,6 +256,69 @@ SUITES = {s.name: s for s in (
                     "transformer-lens-vllm/opt", "interp-engine-vllm/default",
                     "interp-engine-vllm/static", *(b for floors in _FLOORS.values() for b in floors)),
           reference="nnsight-hf/0-8-1", timeout=3600),
+    # Production-like serving-scale suites on realistic variable-length prompt feeds: 256 UltraChat
+    # opening turns (10 to 1,293 tokens, T_out = 64 decode steps) and 256 uncropped WikiText-103
+    # paragraphs (87 to 490 tokens), using stratified B=1 sampling (max_calls=16) and latest public
+    # system releases (nnsight 0.8.2, vLLM-Lens 1.3.0, interp-engine 1.14.3, vLLM-Hook 1.0.1).
+    Suite("serving-offline-8b",
+          entries=(Entry(("logit_lens", "steering"), ("qwen3-8b",),
+                         regimes=("offline",), data="ultrachat:256",
+                         loads=(Offline(256, (1, 16, 64, 256), max_calls=16),)),
+                   Entry(("gen_steering", "conditional_gen_monitor"), ("qwen3-8b",),
+                         regimes=("offline",), data="ultrachat:256", new_tokens=64,
+                         loads=(Offline(256, (1, 16, 64, 256), max_calls=16),)),
+                   Entry(("activation_harvest",), ("qwen3-8b",),
+                         regimes=("offline",), data="wikitext_raw:256",
+                         loads=(Offline(256, (1, 16, 64, 256), max_calls=16),))),
+          backends=("nnsight-hf/0-8-2", "nnsight-vllm/0-8-2/opt/taps", "nnsight-vllm/0-8-2",
+                    "vllm-lens/1-3-0/opt", "interp-engine-vllm/1-14-3/static", "vllm-hook/1-0-1",
+                    "transformer-lens-vllm/opt",
+                    "vllm-plain/0-27-1", "vllm-plain/0-28-0", "vllm-plain/0-30-0",
+                    "vllm-plain/0-32-0"),
+          reference="nnsight-hf/0-8-2", timeout=7200),
+    Suite("serving-online-8b",
+          entries=(Entry(("logit_lens",), ("qwen3-8b",),
+                         regimes=("concurrent", "open"), data="ultrachat:256",
+                         loads=(Concurrent(128, (1, 4, 16, 64)), Open(128, (4, 16, 64)))),
+                   Entry(("gen_steering", "conditional_gen_monitor"), ("qwen3-8b",),
+                         regimes=("concurrent", "open"), data="ultrachat:256", new_tokens=64,
+                         loads=(Concurrent(128, (1, 4, 16, 64)), Open(128, (4, 16, 64))))),
+          backends=("nnsight-hf/0-8-2", "nnsight-vllm/0-8-2/opt/taps/async",
+                    "nnsight-vllm/0-8-2/async", "vllm-lens/1-3-0/opt/async",
+                    "interp-engine-vllm/1-14-3/static",
+                    "vllm-plain/0-27-1", "vllm-plain/0-28-0", "vllm-plain/0-30-0"),
+          reference="nnsight-hf/0-8-2", timeout=7200),
+    Suite("serving-layers-8b",
+          entries=(Entry(("logit_lens_layers",), ("qwen3-8b",),
+                         regimes=("offline",), data="ultrachat:256",
+                         loads=(Offline(256, (16, 256)),), split_rows=True),
+                   Entry(("gen_steering_layers", "gen_readout_layers"), ("qwen3-8b",),
+                         regimes=("offline",), data="ultrachat:256", new_tokens=64,
+                         loads=(Offline(256, (16, 256)),), split_rows=True),
+                   Entry(("activation_harvest_layers",), ("qwen3-8b",),
+                         regimes=("offline",), data="wikitext_raw:256",
+                         loads=(Offline(256, (16, 256)),), split_rows=True)),
+          backends=("nnsight-hf/0-8-2", "nnsight-vllm/0-8-2/opt/taps",
+                    "vllm-lens/1-3-0/opt", "interp-engine-vllm/1-14-3/static", "vllm-hook/1-0-1",
+                    "vllm-plain/0-27-1", "vllm-plain/0-28-0", "vllm-plain/0-30-0",
+                    "vllm-plain/0-32-0"),
+          reference="nnsight-hf/0-8-2", timeout=7200),
+    Suite("serving-offline-72b",
+          entries=(Entry(("logit_lens", "steering"), ("qwen2.5-72b",),
+                         regimes=("offline",), data="ultrachat:256",
+                         loads=(Offline(256, (1, 16, 64, 256), max_calls=16),)),
+                   Entry(("gen_steering", "conditional_gen_monitor"), ("qwen2.5-72b",),
+                         regimes=("offline",), data="ultrachat:256", new_tokens=64,
+                         loads=(Offline(256, (1, 16, 64, 256), max_calls=16),)),
+                   Entry(("activation_harvest",), ("qwen2.5-72b",),
+                         regimes=("offline",), data="wikitext_raw:256",
+                         loads=(Offline(256, (1, 16, 64, 256), max_calls=16),))),
+          backends=("nnsight-hf/0-8-2/gpu4", "nnsight-vllm/0-8-2/opt/taps/tp4",
+                    "vllm-lens/1-3-0/opt/tp4", "interp-engine-vllm/1-14-3/static/tp4",
+                    "vllm-hook/1-0-1/tp4",
+                    "vllm-plain/0-27-1/tp4", "vllm-plain/0-28-0/tp4", "vllm-plain/0-30-0/tp4",
+                    "vllm-plain/0-32-0/tp4"),
+          reference="nnsight-hf/0-8-2/gpu4", timeout=10800),
 )}
 
 
@@ -298,6 +366,7 @@ def cases(entries, realizations="default", labels=None):
 
     specs, skipped, seen, used = [], [], set(), set()
     for entry in entries:
+        entry_used = set()
         for workload in entry.workloads:
             if workload not in WORKLOADS:
                 raise ValueError(f"unknown workload {workload!r}; available: {', '.join(WORKLOADS)}")
@@ -307,11 +376,22 @@ def cases(entries, realizations="default", labels=None):
                 try:
                     spec, rows = instantiate(WORKLOADS[workload], model, data=parse_data(entry.data),
                                              size=entry.size, regimes=entry.regimes,
-                                             realizations=realizations, loads=entry.loads)
+                                             realizations=realizations, loads=entry.loads,
+                                             new_tokens=entry.new_tokens)
                 except NotApplicable as reason:
                     skipped.append({"case": f"{workload}/{model}", "label": "*", "reason": str(reason)})
                     continue
                 skipped += [{"case": spec.name, **row} for row in rows]
+                if entry.labels is not None:
+                    kept = [task for task in spec.tasks if task.label in entry.labels]
+                    inexpressible = {row["label"] for row in rows} & set(entry.labels)
+                    entry_used.update({task.label for task in kept} | inexpressible)
+                    if not kept and inexpressible:
+                        continue                # its rows are reported as skipped above
+                    if not kept:
+                        raise ValueError(f"the suite entry keeps no row of {spec.name}; its rows: "
+                                         + "; ".join(task.label for task in spec.tasks))
+                    spec = dataclasses.replace(spec, tasks=kept)
                 if labels is not None:
                     kept = [task for task in spec.tasks if task.label in labels]
                     if not kept:
@@ -327,6 +407,9 @@ def cases(entries, realizations="default", labels=None):
                         raise ValueError(f"case {one.name} is selected twice")
                     seen.add(key)
                     specs.append(one)
+        if entry.labels is not None and set(entry.labels) - entry_used:
+            raise ValueError(f"suite entry {entry.workloads} names rows none of its cases has: "
+                             f"{sorted(set(entry.labels) - entry_used)}")
     if labels is not None and set(labels) - used:
         raise ValueError(f"--labels names rows no case has: {sorted(set(labels) - used)}")
     if not specs:

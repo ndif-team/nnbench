@@ -271,10 +271,11 @@ def activation_harvest_async(be, model, m, units, *, layer=None, export=True, re
     return _harvest_finish(be, model, be.run_edit(model, units), idx,
                            use_store=use_store, check=check)
 
-
 @cell("gen_capture", family="*", backend="nnsight_opt")
-def gen_capture(be, model, m, units, *, layer, new_tokens, export=True, bound="bounded",
-                residual=None):
+def gen_capture(be, model, m, units, *, new_tokens, layer=None, layers=None, export=True,
+                bound="bounded", residual=None):
+    """`layers` replaces `layer`: each step saves the newest row after each listed layer,
+    `[new_tokens, B, len(layers), d]`."""
     import nnsight
     from isb.methodologies.gen_steering import _check_bound
 
@@ -283,21 +284,28 @@ def gen_capture(be, model, m, units, *, layer, new_tokens, export=True, bound="b
     if not export:                  # the baseline: the plain generation, with no edit installed
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
-    key = ("gen_capture", view.family, layer, residual)
+    idx = (layer,) if layers is None else tuple(layers)
+    key = ("gen_capture", view.family, idx, residual)
     if not _ensure(be, key):
-        block = view.blocks(model)[layer]
+        all_blocks = view.blocks(model)
+        blocks = [all_blocks[i] for i in idx]
         with model.edit(name=EDIT) as (tracer, edit):
             rows = nnsight.save([])
             for _ in tracer.all():
-                rows.append(_last_row(block.output, residual).cpu())
+                for block in blocks:                        # forward order
+                    rows.append(_last_row(block.output, residual).cpu())
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units, max_tokens=new_tokens)
-    return torch.stack([torch.cat(s["rows"], dim=0) for s in saves], dim=1)
+    # each request saved one [1, d] row per step and layer, steps outermost
+    out = torch.stack([torch.cat(s["rows"], dim=0) for s in saves], dim=1)   # [steps * K, B, d]
+    if layers is None:
+        return out
+    return out.reshape(new_tokens, len(idx), *out.shape[1:]).transpose(1, 2)
 
 
 @cell("gen_capture", family="*", backend="nnsight_opt_async")
-def gen_capture_async(be, model, m, units, *, layer, new_tokens, export=True, bound="bounded",
-                      residual=None):
+def gen_capture_async(be, model, m, units, *, new_tokens, layer=None, layers=None, export=True,
+                      bound="bounded", residual=None):
     import nnsight
     from isb.methodologies.gen_steering import _check_bound
 
@@ -306,21 +314,27 @@ def gen_capture_async(be, model, m, units, *, layer, new_tokens, export=True, bo
     if not export:
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
-    key = ("gen_capture", view.family, layer, residual)
+    idx = (layer,) if layers is None else tuple(layers)
+    key = ("gen_capture", view.family, idx, residual)
     with be.edit_lock:
         if not _ensure(be, key):
-            block = view.blocks(model)[layer]
+            all_blocks = view.blocks(model)
+            blocks = [all_blocks[i] for i in idx]
 
             async def _install():
                 async with model.edit(name=EDIT) as (tracer, edit):
                     rows = nnsight.save([])
                     for _ in tracer.all():
-                        rows.append(_last_row(block.output, residual).cpu())
+                        for block in blocks:                # forward order
+                            rows.append(_last_row(block.output, residual).cpu())
                 return edit
 
             be.remember_edit(key, be._run_coro(_install()))
     saves = be.run_edit(model, units, max_tokens=new_tokens)
-    return torch.stack([torch.cat(s["rows"], dim=0) for s in saves], dim=1)
+    out = torch.stack([torch.cat(s["rows"], dim=0) for s in saves], dim=1)
+    if layers is None:
+        return out
+    return out.reshape(new_tokens, len(idx), *out.shape[1:]).transpose(1, 2)
 
 
 def _apply_steering(targets, unit, share, strengths, scale_by, residual):
@@ -423,26 +437,30 @@ def _gen_steering_finish(be, model, units, new_tokens, check):
 
 @cell("gen_steering", family="*", backend="nnsight_opt")
 def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
-                 scale_by="mean_norm", residual=None, check=False):
+                 scale_by="mean_norm", layers=None, residual=None, check=False):
     """A timed call returns the tokens each steered request generated, `[new_tokens, B, 1]`; a
     check call's edit also saves each step's engine logits, `[new_tokens, B, vocab]`. At `alpha=0`
-    a timed call is the plain generation, with no edit installed."""
+    a timed call is the plain generation, with no edit installed. `layers` replaces `layer`: each
+    listed block is written in forward order, `alpha / len(layers)` each."""
     view, residual = _resolve_view(m, residual)
     if alpha == 0 and not check:
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
-    key = ("gen_steering", view.family, layer, target, alpha, scale_by, residual, check)
+    idx = (layer,) if layers is None else tuple(layers)
+    share = alpha / len(idx)
+    key = ("gen_steering", view.family, idx, target, alpha, scale_by, residual, check)
     if not _ensure(be, key):
         import nnsight
 
         unit = checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
-        block = view.blocks(model)[layer]
+        all_blocks = view.blocks(model)
+        targets = [all_blocks[i] for i in idx]
         with model.edit(name=EDIT) as (tracer, edit):
             if check:
                 rows = nnsight.save([])
             for _ in tracer.all():                                # prefill and every decode step
                 if alpha != 0:
-                    _apply_steering([block], unit, alpha, None, scale_by, residual)
+                    _apply_steering(targets, unit, share, None, scale_by, residual)
                 if check:
                     rows.append(model.logits[-1:].clone())
         be.remember_edit(key, edit)
@@ -451,18 +469,21 @@ def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new
 
 @cell("gen_steering", family="*", backend="nnsight_opt_async")
 def gen_steering_async(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
-                       scale_by="mean_norm", residual=None, check=False):
+                       scale_by="mean_norm", layers=None, residual=None, check=False):
     view, residual = _resolve_view(m, residual)
     if alpha == 0 and not check:
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
-    key = ("gen_steering", view.family, layer, target, alpha, scale_by, residual, check)
+    idx = (layer,) if layers is None else tuple(layers)
+    share = alpha / len(idx)
+    key = ("gen_steering", view.family, idx, target, alpha, scale_by, residual, check)
     with be.edit_lock:
         if not _ensure(be, key):
             import nnsight
 
             unit = checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
-            block = view.blocks(model)[layer]
+            all_blocks = view.blocks(model)
+            targets = [all_blocks[i] for i in idx]
 
             async def _install():
                 async with model.edit(name=EDIT) as (tracer, edit):
@@ -470,7 +491,7 @@ def gen_steering_async(be, model, m, units, *, layer=8, target=" Rome", alpha=6.
                         rows = nnsight.save([])
                     for _ in tracer.all():                        # prefill and every decode step
                         if alpha != 0:
-                            _apply_steering([block], unit, alpha, None, scale_by, residual)
+                            _apply_steering(targets, unit, share, None, scale_by, residual)
                         if check:
                             rows.append(model.logits[-1:].clone())
                 return edit
