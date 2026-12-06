@@ -83,7 +83,7 @@ def _write_failure(output: Path, identity: dict, error: BaseException) -> None:
 
 
 def _publish_one(spec, experiment, identity, backend, run, base_provenance, output: Path, *,
-                 model=None) -> None:
+                 model=None, plain_cache=None, load_s: float | None = None) -> None:
     import torch
     from isb.sweep.execute import execute_run
 
@@ -96,7 +96,8 @@ def _publish_one(spec, experiment, identity, backend, run, base_provenance, outp
         with tempfile.TemporaryDirectory(prefix=".partial-", dir=output) as staging:
             partial = Path(staging)
             execute_run(spec, run, str(partial), "result", backend=backend,
-                        interface=backend.name, provenance=provenance, model=model)
+                        interface=backend.name, provenance=provenance, model=model,
+                        plain_cache=plain_cache, load_s=load_s)
             artifact = torch.load(partial / "result.pt", map_location="cpu", weights_only=True)
             outputs, provenance = artifact["outputs"], artifact["provenance"]
             metadata = outputs.get(("__meta__",), {})
@@ -197,8 +198,13 @@ def _session(create_backend, job: Path, output: Path):
         torch.manual_seed(first_exp["seed"])
         backend, run = create_backend(first_spec)
         base_provenance = resolve_provenance(run)
+        from time import perf_counter
+
         active_repo = first_spec.repo
+        t_load = perf_counter()
         model = backend.load(active_repo)
+        load_s = round(perf_counter() - t_load, 3)
+        plain_cache = {}
         print(LOAD_END, flush=True)
     except Exception as error:
         traceback.print_exc()
@@ -217,11 +223,14 @@ def _session(create_backend, job: Path, output: Path):
                     backend, run = candidate_be, candidate_run
                     base_provenance = resolve_provenance(run)
                     active_repo = spec.repo
+                    t_load = perf_counter()
                     model = backend.load(active_repo)
+                    load_s = round(perf_counter() - t_load, 3)
+                    plain_cache = {}
             print(slot_begin(slot), flush=True)
             try:
                 _publish_one(spec, experiment, identity, backend, run, base_provenance, slot_out,
-                             model=model)
+                             model=model, plain_cache=plain_cache, load_s=load_s)
             except Exception as error:
                 traceback.print_exc()
                 first_error = first_error or error

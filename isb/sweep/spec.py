@@ -79,9 +79,9 @@ class ExecutionRegime:
                              f"got {self.rate!r}")
         if self.kind in LOAD_KINDS and (self.score_units < 1 or self.passes < 1):
             raise ValueError("score_units and passes must be positive")
-        if self.sampled_from is not None and (self.kind != "offline"
+        if self.sampled_from is not None and (self.kind not in LOAD_KINDS
                                               or self.sampled_from <= len(self.units)):
-            raise ValueError("sampled_from marks an offline regime whose units are a sample of "
+            raise ValueError("sampled_from marks a load regime whose units are a sample of "
                              "a larger unit list")
 
     @property
@@ -447,10 +447,21 @@ class Concurrent:
     """Closed-loop serving (`vllm bench serve --max-concurrency`, AIPerf's concurrency sweep):
     `units` units of the workload's single-unit regime (interactive, else
     generation), with `c` clients each issuing one unit per call until none are left. One regime
-    per entry of `concurrency`."""
+    per entry of `concurrency`. When `min_units` or `per_client` is set, a concurrency level `c`
+    runs `min(units, max(min_units or 0, (per_client or 0) * c))` length-stratified units
+    (`stratified`), so `c=1` does not run hundreds of sequential requests while high `c` still
+    fills the batch."""
     units: int
     concurrency: tuple = (1,)
     passes: int = 3
+    min_units: int | None = None
+    per_client: int | None = None
+
+    def __post_init__(self):
+        if self.min_units is not None and self.min_units < 1:
+            raise ValueError("min_units must be positive, or None")
+        if self.per_client is not None and self.per_client < 1:
+            raise ValueError("per_client must be positive, or None")
 
 
 @dataclass(frozen=True)
@@ -585,6 +596,20 @@ def _offline(units, batch_size, max_calls, **settings):
     return replace(regime, units=stratified(pool, batch_size * max_calls), sampled_from=len(pool))
 
 
+def _concurrent(units, concurrency, min_units, per_client, **settings):
+    """A concurrent regime over `units`: every unit, or with `min_units`/`per_client` set, a
+    length-stratified sample of `max(min_units, per_client * concurrency)` units when smaller than
+    the pool."""
+    regime = ExecutionRegime("concurrent", units, concurrency=concurrency, **settings)
+    pool = regime.units
+    if min_units is None and per_client is None:
+        return regime
+    target = max(min_units or 0, (per_client or 0) * concurrency)
+    if target < 1 or target >= len(pool):
+        return regime
+    return replace(regime, units=stratified(pool, target), sampled_from=len(pool))
+
+
 def _load_regimes(workload: Workload, load):
     """The regimes a load pattern derives from `workload`'s own regimes, and the reason for any it
     leaves out (None when there is none). A load the workload does not declare derives nothing.
@@ -619,8 +644,8 @@ def _load_regimes(workload: Workload, load):
     if single is None:
         return [], f"{kind} needs a single-unit interactive or generation regime"
     if kind == "concurrent":
-        return [ExecutionRegime("concurrent", _resized(single.data, load.units),
-                                new_tokens=single.new_tokens, concurrency=c, passes=load.passes)
+        return [_concurrent(_resized(single.data, load.units), c, load.min_units, load.per_client,
+                            new_tokens=single.new_tokens, passes=load.passes)
                 for c in load.concurrency], None
     return [ExecutionRegime("open", _resized(single.data, load.units), new_tokens=single.new_tokens,
                             rate=float(r), passes=load.passes)

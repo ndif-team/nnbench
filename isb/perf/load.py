@@ -164,6 +164,14 @@ class LoadResult:
     # (`record_token_times`): time to first token, and mean time per token after the first
     ttft_ms: list = field(default_factory=list)
     tpot_ms: list = field(default_factory=list)
+    # optional token counts per pass (populated by execute.py when a tokenizer is available)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    # open loop: True when pass 1 exceeded 1.5x the arrival span and remaining passes were skipped
+    saturated: bool = False
+    # closed-loop steady-state window (excluding initial ramp-up and final straggler drain)
+    steady_throughput: float | None = None
+    steady_request_ms: list = field(default_factory=list)
 
     def collect_token_times(self) -> None:
         """Take the token times reported since the last drain into this result."""
@@ -184,7 +192,7 @@ class LoadResult:
         return _percentile(self.request_ms, q)
 
     def _token_summary(self) -> dict:
-        """The token-time fields, present only for the measure a backend reported."""
+        """The token-time and token-throughput fields, present only when recorded."""
         out = {}
         for name, values in (("ttft", self.ttft_ms), ("tpot", self.tpot_ms)):
             if values:
@@ -193,21 +201,40 @@ class LoadResult:
                             f"{name}_p99_ms": _percentile(values, 99),
                             f"{name}_mean_ms": statistics.fmean(values),
                             f"{name}_ms": list(values)})
+        pass_s = self.median_pass_ms / 1000.0
+        if pass_s > 0:
+            if self.input_tokens is not None:
+                out["input_tokens"] = self.input_tokens
+                out["input_tok_s"] = self.input_tokens / pass_s
+            if self.output_tokens is not None:
+                out["output_tokens"] = self.output_tokens
+                out["output_tok_s"] = self.output_tokens / pass_s
+            if self.input_tokens is not None and self.output_tokens is not None:
+                out["total_tok_s"] = (self.input_tokens + self.output_tokens) / pass_s
         return out
 
     def summary(self) -> dict:
         return {**self._summary(), **self._token_summary()}
 
     def _summary(self) -> dict:
-        return {"units": self.units, "calls_per_pass": self.calls, "concurrency": self.concurrency,
-                "serial": self.serial, "passes": len(self.pass_ms),
-                "pass_ms": list(self.pass_ms), "median_pass_ms": self.median_pass_ms,
-                "request_p50_ms": self.percentile(50), "request_p90_ms": self.percentile(90),
-                "request_p99_ms": self.percentile(99),
-                "request_mean_ms": statistics.fmean(self.request_ms),
-                "request_ms": list(self.request_ms),
-                **({"offered_rate": self.offered_rate, "max_in_flight": self.max_in_flight}
-                   if self.offered_rate is not None else {})}
+        out = {"units": self.units, "calls_per_pass": self.calls, "concurrency": self.concurrency,
+               "serial": self.serial, "passes": len(self.pass_ms),
+               "pass_ms": list(self.pass_ms), "median_pass_ms": self.median_pass_ms,
+               "request_p50_ms": self.percentile(50), "request_p90_ms": self.percentile(90),
+               "request_p99_ms": self.percentile(99),
+               "request_mean_ms": statistics.fmean(self.request_ms),
+               "request_ms": list(self.request_ms)}
+        if self.offered_rate is not None:
+            out.update({"offered_rate": self.offered_rate, "max_in_flight": self.max_in_flight})
+            if self.saturated:
+                out["saturated"] = True
+        if self.steady_throughput is not None and self.steady_request_ms:
+            out.update({
+                "steady_throughput": self.steady_throughput,
+                "steady_request_p50_ms": _percentile(self.steady_request_ms, 50),
+                "steady_request_p99_ms": _percentile(self.steady_request_ms, 99),
+            })
+        return out
 
 
 def run_offline(prepare: Callable[[list], Callable[[], Any]], chunks: list, *, passes: int,
@@ -228,7 +255,9 @@ def run_offline(prepare: Callable[[list], Callable[[], Any]], chunks: list, *, p
         if timed:
             force_gc()
             reset_peak_mem()
-        calls = [prepare(chunk) for chunk in chunks]
+        # Warm up at most 2 chunks (enough to prime CUDA graphs and edits) instead of a full pass.
+        active = chunks if timed else chunks[:2]
+        calls = [prepare(chunk) for chunk in active]
         sync_ranks()
         sync_cuda()
         _TOKEN_TIMES.drain()                 # what untimed calls reported is not this pass's
@@ -238,8 +267,8 @@ def run_offline(prepare: Callable[[list], Callable[[], Any]], chunks: list, *, p
             out = call()
             if timed:
                 result.request_ms.append((perf_counter() - t0) * 1000.0)
-            if index in covering:
-                outputs[index] = out
+                if index in covering:
+                    outputs[index] = out
         sync_cuda()
         if timed:
             result.pass_ms.append((perf_counter() - start) * 1000.0)
@@ -270,7 +299,7 @@ def run_concurrent(prepare: Callable[[Any], Callable[[], Any]], units: list, *, 
             calls = {index: prepare(units[index]) for index in indices}   # outside the pass timer
             pending = iter(indices)
             take = threading.Lock()
-            errors, latencies, produced = [], [], {}
+            errors, latencies, completions, produced = [], [], [], {}
             workers = min(concurrency, len(indices))
             barrier = threading.Barrier(workers) if warm_all and workers > 1 else None
 
@@ -289,7 +318,10 @@ def run_concurrent(prepare: Callable[[Any], Callable[[], Any]], units: list, *, 
                         else:
                             with gate:
                                 out = calls[index]()
-                        latencies.append((perf_counter() - t0) * 1000.0)
+                        t1 = perf_counter()
+                        lat = (t1 - t0) * 1000.0
+                        latencies.append(lat)
+                        completions.append((t1, lat))
                         if index < keep:
                             produced[index] = out
                     except BaseException as error:      # stop the sweep; re-raised below
@@ -311,13 +343,26 @@ def run_concurrent(prepare: Callable[[Any], Callable[[], Any]], units: list, *, 
                 result.pass_ms.append(elapsed)
                 result.request_ms.extend(latencies)
                 result.collect_token_times()
+                # Steady-state window: exclude the initial `ramp` completions and final `ramp`
+                # drain completions when the pass has enough units (>= 3 * concurrency).
+                ramp = min(concurrency, len(indices))
+                if len(completions) >= 3 * ramp and ramp >= 1:
+                    ordered = sorted(completions, key=lambda pair: pair[0])
+                    window = ordered[ramp:-ramp]
+                    span_s = window[-1][0] - ordered[ramp - 1][0]
+                    if span_s > 0:
+                        steady_rates.append(len(window) / span_s)
+                        result.steady_request_ms.extend(lat for _, lat in window)
             return produced
 
+        steady_rates = []
         sweep(list(range(n_workers)), timed=False, warm_all=True)
         force_gc()
         reset_peak_mem()
         for _ in range(passes):
             outputs = sweep(list(range(len(units))), timed=True)
+        if steady_rates:
+            result.steady_throughput = statistics.median(steady_rates)
         result.peak_mem_mb = peak_mem_mb()
     return result, outputs
 
@@ -344,6 +389,21 @@ def kept_up(summary: dict) -> bool:
     # a wire version 2 record holds no request latencies; it is judged on the span alone
     service_ms = min(summary["request_ms"]) if "request_ms" in summary else 0.0
     return summary["median_pass_ms"] <= 1.1 * (span_ms + service_ms)
+
+
+def goodput(summary: dict, *, ttft_slo_ms: float = 2000.0, tpot_slo_ms: float = 100.0) -> dict | None:
+    """SLO-constrained goodput for a generating load summary with per-request `ttft_ms` and
+    `tpot_ms`: returns `{"slo_attainment", "goodput_units_s"}`, or None when token times were not
+    recorded."""
+    ttft = summary.get("ttft_ms")
+    tpot = summary.get("tpot_ms")
+    if not ttft or not tpot or len(ttft) != len(tpot):
+        return None
+    met = sum(1 for a, b in zip(ttft, tpot) if a <= ttft_slo_ms and b <= tpot_slo_ms)
+    attainment = met / len(ttft)
+    pass_s = summary["median_pass_ms"] / 1000.0
+    units_s = summary["units"] / pass_s if pass_s > 0 else 0.0
+    return {"slo_attainment": attainment, "goodput_units_s": units_s * attainment}
 
 
 def run_open(prepare: Callable[[Any], Callable[[], Any]], units: list, *, rate: float, passes: int,
@@ -408,15 +468,27 @@ def run_open(prepare: Callable[[Any], Callable[[], Any]], units: list, *, rate: 
                 raise errors[0]
             return elapsed, latencies, produced, state["peak"]
 
-        pool.submit(prepare(units[0])).result()                 # warm-up on the persistent pool, untimed
+        # Warm up with concurrent requests (up to 8 on async backends, 1 on serial) so thread-pool
+        # handles and multi-request CUDA graph buckets are primed before pass 1.
+        warm_n = 1 if serial else min(8, len(units))
+        warm_futs = [pool.submit(prepare(units[i])) for i in range(warm_n)]
+        for fut in warm_futs:
+            fut.result()
         force_gc()
         reset_peak_mem()
+        span_ms = offsets[-1] * 1000.0
         outputs = {}
-        for _ in range(passes):
+        for pass_idx in range(passes):
             elapsed, latencies, outputs, peak = sweep()
             result.pass_ms.append(elapsed)
             result.request_ms.extend(latencies)
             result.collect_token_times()
             result.max_in_flight = max(result.max_in_flight, peak)
+            # Early-stop on saturation: if pass 1 falls >1.5x behind the arrival span, skip
+            # redundant queue-draining passes.
+            service_ms = min(latencies) if latencies else 0.0
+            if pass_idx == 0 and passes > 1 and elapsed > 1.5 * (span_ms + service_ms):
+                result.saturated = True
+                break
         result.peak_mem_mb = peak_mem_mb()
     return result, outputs

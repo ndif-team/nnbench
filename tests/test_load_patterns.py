@@ -187,7 +187,7 @@ def test_offline_issues_chunks_back_to_back_and_keeps_the_first_units():
         return lambda: seen.append(list(chunk)) or torch.tensor([[float(u)] for u in chunk])
     chunks = [[0, 1, 2], [3, 4, 5], [6, 7]]
     result, outputs = run_offline(prepare, chunks, passes=2, keep=4)
-    assert seen == chunks * 3                       # one warm-up pass, then two timed passes
+    assert seen == chunks[:2] + chunks * 2          # bounded warmup (<=2 chunks), then two timed passes
     assert result.units == 8 and result.calls == 3 and len(result.pass_ms) == 2
     assert len(result.request_ms) == 6 and sorted(outputs) == [0, 1]
     assert result.throughput > 0 and result.summary()["passes"] == 2
@@ -261,7 +261,7 @@ def test_open_loop_issues_on_arrival_without_waiting_for_returns():
     result, outputs = run_open(probe.call, list(range(12)), rate=2000.0, passes=1, keep=3,
                                serial=False)
     assert probe.peak > 1 and result.max_in_flight > 1 and result.concurrency == 0
-    assert len(result.request_ms) == 12 and len(probe.calls) == 1 + 12   # warm-up, then the pass
+    assert len(result.request_ms) == 12 and len(probe.calls) == 8 + 12   # concurrent warm-up (<=8), then the pass
     assert sorted(outputs) == [0, 1, 2]
     assert result.summary()["offered_rate"] == 2000.0
 
@@ -712,3 +712,112 @@ def test_the_timed_lock_covers_a_regimes_timed_calls_and_not_its_check_calls(tmp
     assert not held and backend.calls[0] is True and backend.calls[-1] is False
     timed = backend.calls.index(False)              # every timed call first, under the lock
     assert timed > 0 and not any(backend.calls[timed:])
+
+
+def test_concurrent_stratified_budget_scales_with_concurrency():
+    from isb.data import DataRef
+    from isb.sweep.spec import Concurrent, spec_with_data
+
+    spec, _ = instantiate(
+        WORKLOADS["logit_lens"], "gpt2", regimes=("concurrent",),
+        loads=(Concurrent(256, (1, 4, 16, 64), min_units=16, per_client=4),),
+    )
+    assert [len(r.units) for r in spec.regimes] == [16, 16, 64, 256]
+    assert [r.sampled_from for r in spec.regimes] == [256, 256, 256, None]
+    rebound = spec_with_data(spec, DataRef("ultrachat", 256))
+    assert [len(r.units) for r in rebound.regimes] == [16, 16, 64, 256]
+    assert [r.sampled_from for r in rebound.regimes] == [256, 256, 256, None]
+
+
+def test_offline_warmup_caps_at_two_chunks_and_open_early_stops_on_saturation():
+    seen = []
+
+    def prepare(chunk):
+        def call():
+            seen.append(chunk)
+            return torch.zeros(len(chunk), 1)
+        return call
+
+    chunks = [[i] for i in range(6)]
+    res, _ = run_offline(prepare, chunks, passes=2, keep=1)
+    # 2 warmup chunks + 2 timed passes * 6 chunks = 14 calls (not 18)
+    assert len(seen) == 14 and res.calls == 6 and len(res.pass_ms) == 2
+
+    # Open-loop early-stop: 4 arrivals at 100 req/s (span ~30 ms), each taking 40 ms serially
+    # -> pass 1 takes ~160 ms >> 1.5 * (30 + 40), so passes 2 and 3 are skipped.
+    slow_calls = []
+
+    def slow_prepare(u):
+        def call():
+            slow_calls.append(u)
+            time.sleep(0.04)
+            return torch.zeros(1, 1)
+        return call
+
+    open_res, _ = run_open(slow_prepare, [0, 1, 2, 3], rate=100.0, passes=3, keep=1, serial=True)
+    summary = open_res.summary()
+    assert open_res.saturated is True and summary["saturated"] is True
+    assert summary["passes"] == 1
+    assert len(slow_calls) == 1 + 4  # 1 serial warmup + 4 requests of pass 1
+
+
+def test_concurrent_steady_state_token_throughput_and_goodput():
+    from isb.perf.load import goodput, record_token_times
+
+    def prepare(u):
+        def call():
+            time.sleep(0.002)
+            record_token_times(10.0 if u % 2 == 0 else 5000.0, 20.0)
+            return torch.zeros(1, 1)
+        return call
+
+    res, _ = run_concurrent(prepare, list(range(12)), concurrency=2, passes=2, keep=2, serial=False)
+    res.input_tokens = 1200
+    res.output_tokens = 768
+    s = res.summary()
+    assert s["steady_throughput"] > 0 and s["steady_request_p50_ms"] > 0
+    assert s["input_tok_s"] > 0 and s["output_tok_s"] > 0
+    assert abs(s["total_tok_s"] - (s["input_tok_s"] + s["output_tok_s"])) < 1e-6
+    gp = goodput(s, ttft_slo_ms=2000.0, tpot_slo_ms=100.0)
+    assert gp is not None and abs(gp["slo_attainment"] - 0.5) < 1e-9
+    assert gp["goodput_units_s"] > 0
+
+
+def test_session_plain_cache_and_load_s(tmp_path):
+    from isb.runfile import load_run
+
+    backend = _Backend()
+    plain_calls = []
+    orig_plain = backend.plain
+
+    def counting_plain(model, units, *, new_tokens=1):
+        plain_calls.append((len(units), new_tokens))
+        return orig_plain(model, units, new_tokens=new_tokens)
+
+    backend.plain = counting_plain
+    spec = _spec()
+    spec.regimes = spec.regimes[:1]
+    cache = {}
+    run_cfg = RunConfig(EngineConfig("transformers", mode="eager", params={}))
+    execute_run(spec, run_cfg, str(tmp_path), "slot0", backend=backend, interface="hf",
+                plain_cache=cache)
+    n_after_first = len(plain_calls)
+    assert n_after_first > 0
+    execute_run(spec, run_cfg, str(tmp_path), "slot1", backend=backend, interface="hf",
+                plain_cache=cache)
+    assert len(plain_calls) == n_after_first  # cached: zero additional plain() calls
+    out1, prov1 = load_run(str(tmp_path), "slot1")
+    assert prov1["load_s"] >= 0.0
+    assert out1[("__meta__",)][("__vanilla__", spec.regimes[0].name)]["cached"] is True
+
+
+def test_serving_8b_combined_suite_expands_cleanly():
+    from isb.jobs.layout import config
+    from isb.suites import SUITES, suite_cases
+
+    suite = SUITES["serving-8b"]
+    specs = suite_cases("serving-8b")
+    assert len(specs) == 5
+    for b in suite.backends:
+        config(b)
+    config(suite.reference)

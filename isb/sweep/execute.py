@@ -250,6 +250,23 @@ def _load_record(regime, result):
                                  if regime.sampled_from is not None else {})}}, regime.name)
 
 
+def _count_tokens(model, units, new_tokens):
+    """Total (input_tokens, output_tokens) across `units` for a load pass; `input_tokens` is None
+    when the model exposes no tokenizer (e.g., synthetic unit-test doubles)."""
+    from ..backends.base import prompts_of
+
+    prompts = prompts_of(units)
+    output_tokens = len(prompts) * (new_tokens or 1)
+    tok = getattr(model, "tokenizer", None)
+    if tok is None or not hasattr(tok, "encode"):
+        return None, output_tokens
+    try:
+        input_tokens = sum(len(tok.encode(p)) for p in prompts)
+    except Exception:
+        return None, output_tokens
+    return input_tokens, output_tokens
+
+
 def _measure(spec, regime, be, model, prepare):
     """One measurement of `prepare(units)` calls under the regime: `warmup` untimed calls then
     `n_trials` timed calls over the regime's timed units for an execution regime, or the load
@@ -261,6 +278,8 @@ def _measure(spec, regime, be, model, prepare):
     if regime.kind in LOAD_KINDS:
         worker.reset()
         result, out = _run_load(regime, prepare, be)
+        result.input_tokens, result.output_tokens = _count_tokens(
+            model, regime.units, regime.new_tokens or 1)
         return {**_load_record(regime, result), **worker.record(worker.peak_mb())}, out
     timing, out = time_cell(functools.partial(prepare, _timed_units(regime)),
                             warmup=spec.warmup, n_trials=spec.n_trials, worker_memory=worker)
@@ -315,12 +334,31 @@ def _call_bytes(regime, out):
     return returned_bytes(out)
 
 
-def _plain(spec, regime, be, model, record):
+def _plain_cache_key(regime):
+    """Session-local cache key for `__vanilla__` (`be.plain`) timings: identical regime shape,
+    decode length, and exact unit sequence share one measurement across workloads in a session."""
+    import hashlib
+
+    units_sig = hashlib.sha256(repr(regime.units).encode("utf-8", errors="replace")).hexdigest()
+    return (regime.kind, regime.data_name, regime.new_tokens or 1, regime.batch_size,
+            regime.concurrency, regime.rate, regime.passes, regime.aggregate, units_sig)
+
+
+def _plain(spec, regime, be, model, record, plain_cache=None):
     """Time the backend's own request with nothing attached over the same units, in the same call
     form and timing loop as the cells: the intervention-overhead denominator. Recorded as
-    unavailable when the backend has no plain request."""
+    unavailable when the backend has no plain request. Reuses a cached timing from `plain_cache`
+    when an earlier workload in the same session already timed the exact same plain request."""
     new_tokens = regime.new_tokens or 1
     record["new_tokens"] = new_tokens
+    cache_key = _plain_cache_key(regime) if plain_cache is not None else None
+    if cache_key is not None and cache_key in plain_cache:
+        cached = deepcopy(plain_cache[cache_key])
+        if cached is None:
+            record.update(unavailable="plain unavailable (cached)", error=None)
+            return None
+        record.update(cached, cached=True, error=None)
+        return cached
 
     def prepare(units):
         if new_tokens > 1 and units and isinstance(units[0], tuple):
@@ -338,15 +376,19 @@ def _plain(spec, regime, be, model, record):
         timing, _ = _measure(spec, regime, be, model, prepare)
     except NotImplementedError as error:
         record.update(unavailable=str(error), error=None)
+        if cache_key is not None:
+            plain_cache[cache_key] = None
         return None
     except Exception as error:
         _failure(record, error)
         return None
     record.update(timing, error=None)
+    if cache_key is not None:
+        plain_cache[cache_key] = deepcopy(timing)
     return timing
 
 
-def _execute_regime(spec, regime, iface, be, model, meta, outputs):
+def _execute_regime(spec, regime, iface, be, model, meta, outputs, plain_cache=None):
     """One regime: the baseline cell, the plain request and every case, each timed under the
     regime; then the untimed calls: the per-unit reference stack a multi-unit call is scored
     against, each case's check calls and the effect check for the single-unit regimes. A check run
@@ -372,7 +414,8 @@ def _execute_regime(spec, regime, iface, be, model, meta, outputs):
                 _success(baseline)
             except Exception as e:
                 _failure(baseline, e)
-            plain = _plain(spec, regime, be, model, meta.setdefault(("__vanilla__", name), {}))
+            plain = _plain(spec, regime, be, model, meta.setdefault(("__vanilla__", name), {}),
+                           plain_cache=plain_cache)
 
         for label, params, alternative in _cases(spec, iface):
             key = (name, label)
@@ -531,11 +574,14 @@ def _layer_count(model):
 
 
 def execute_run(spec, run: RunConfig, out_dir: str, run_name: str,
-                backend=None, interface=None, provenance=None, model=None) -> str:
+                backend=None, interface=None, provenance=None, model=None,
+                plain_cache=None, load_s: float | None = None) -> str:
     """Run every (regime, task) cell of `spec` on `run`'s stack; write outputs + provenance.
     Returns the outputs path. Cell errors are isolated and recorded in meta, never fatal to the
     run (the engine survives; later cells still execute). When `model` is passed in, the caller
     owns its `load`/`teardown` lifecycle across experiments and `reset_experiment` runs here."""
+    from time import perf_counter
+
     prov = resolve_provenance(run) if provenance is None else deepcopy(provenance)
     be = make_backend(run, spec) if backend is None else backend
     iface = cell_interface(run) if interface is None else interface
@@ -547,7 +593,11 @@ def execute_run(spec, run: RunConfig, out_dir: str, run_name: str,
         allow_callable_rpc()             # before the engine starts: the worker-memory RPC
     try:
         if owns_model:
+            t_load = perf_counter()
             model = be.load(spec.repo)
+            load_s = round(perf_counter() - t_load, 3)
+        if load_s is not None:
+            prov["load_s"] = load_s
         count = _layer_count(model) if spec.n_layers is not None else None
         if count is not None and count != spec.n_layers:
             raise ValueError(f"{spec.repo} has {count} layers; the model row says {spec.n_layers}")
@@ -566,7 +616,7 @@ def execute_run(spec, run: RunConfig, out_dir: str, run_name: str,
                 "vocab_size": len(vocab),
             }
         for regime in spec.regimes:
-            _execute_regime(spec, regime, iface, be, model, meta, outputs)
+            _execute_regime(spec, regime, iface, be, model, meta, outputs, plain_cache=plain_cache)
     finally:
         if not owns_model and model is not None:
             with contextlib.suppress(Exception):
