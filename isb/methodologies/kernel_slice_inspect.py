@@ -383,8 +383,11 @@ def moe_expert_slice_hf(be, model, units, *, layer, site="router_logits", expert
 @cell("moe_expert_slice", family="nemotron", backend="vllm_async")
 @cell("moe_expert_slice", family="deepseek", backend="vllm_async")
 @cell("moe_expert_slice", family="qwen3_5", backend="vllm_async")
+@cell("moe_expert_slice", family="qwen3_5", backend="nnsight_opt")
 def moe_expert_slice_vllm(be, model, units, *, layer, site="router_logits", experts=(0,), slot=0):
     _check_site(site)
+    if hasattr(be, "clear_edit"):
+        be.clear_edit()
     blocks = (model.language_model.model.layers
               if model is not None and hasattr(model, "language_model")
               else model.model.layers if model is not None else None)

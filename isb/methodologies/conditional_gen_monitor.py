@@ -123,10 +123,11 @@ def _monitor_step(blocks, last, *, probe_layer, layer, condition, probe, lens, t
                                                                                 copies)
         new_hidden = hidden.clone()
         # only the units that fired change; the others keep their own row
-        new_hidden[..., -1, :] = torch.where(fired[:, None], steered, newest).reshape(
+        fired_d = fired.to(hidden.device)
+        new_hidden[..., -1, :] = torch.where(fired_d[:, None], steered, newest).reshape(
             new_hidden[..., -1, :].shape)
         blocks[layer].output = (new_hidden, *out[1:]) if is_tuple else new_hidden
-        (stream + (steered - newest))[fired].cpu()                       # the monitor's log
+        (stream + (steered - newest))[fired_d].cpu()                       # the monitor's log
 
 
 def _lens(m, model, condition, engine):

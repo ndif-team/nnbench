@@ -73,20 +73,21 @@ def _steps(rows, new_tokens):
     return torch.cat([r.float().cpu() for r in rows], dim=0)
 
 
-@cell("logit_lens", family="llama", backend="nnsight_opt")
-def logit_lens(be, model, units, *, layers="all", check=False):
+@cell("logit_lens", family="*", backend="nnsight_opt")
+def logit_lens(be, model, m, units, *, layers="all", check=False):
     """Each layer's last-token fused stream through the final norm and `logits_processor`.
     With `attach=True` (default), collects last-token fused rows across layers and runs
     16-layer chunked coalesced `norm -> logits_processor -> ArgmaxCpu` once after the final
     layer (fair parity with vLLM-Lens and interp-engine, pure single-request code); with
     `attach=False` (EQ2 inline-op control), unembeds inline one layer at a time."""
-    blocks = model.model.layers
+    view = m.for_backend("vllm_sync")
+    blocks = view.blocks(model)
     n = len(blocks)
     idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     attach = be.attach
     key = ("logit_lens", tuple(idx), check, attach)
     if not _ensure(be, key):
-        norm, head = model.model.norm, model.lm_head
+        norm, head, processor = view.norm(model), view.head(model), view.logits_processor(model)
         if be.vectorized:
             with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
                 h_rows = []
@@ -95,7 +96,7 @@ def logit_lens(be, model, units, *, layers="all", check=False):
                     h_rows.append(out[0][-1:] + out[1][-1:])
                 chunks = []
                 for s in range(0, len(h_rows), LENS_CHUNK):
-                    logits = model.logits_processor(head, norm(torch.cat(h_rows[s:s + LENS_CHUNK])))
+                    logits = processor(head, norm(torch.cat(h_rows[s:s + LENS_CHUNK])))
                     chunks.append(logits.cpu() if check else logits.argmax(-1, keepdim=True).cpu())
                     del logits
                 lens = torch.cat(chunks).save()                     # [n_layers, vocab] or [n_layers, 1]
@@ -109,7 +110,7 @@ def logit_lens(be, model, units, *, layers="all", check=False):
                     h_rows.append(sum_last(out[0][-1:], out[1][-1:]))
                 chunks = []
                 for s in range(0, len(h_rows), LENS_CHUNK):
-                    logits = model.logits_processor(head, norm(torch.cat(h_rows[s:s + LENS_CHUNK])))
+                    logits = processor(head, norm(torch.cat(h_rows[s:s + LENS_CHUNK])))
                     chunks.append(logits.cpu() if check else argmax_cpu(logits))
                     del logits
                 lens = torch.cat(chunks).save()                     # [n_layers, vocab] or [n_layers, 1]
@@ -118,7 +119,7 @@ def logit_lens(be, model, units, *, layers="all", check=False):
                 rows = []
                 for i in idx:
                     out = blocks[i].output
-                    logits = model.logits_processor(head, norm(out[0][-1:] + out[1][-1:]))
+                    logits = processor(head, norm(out[0][-1:] + out[1][-1:]))
                     rows.append(logits.cpu() if check else logits.argmax(-1, keepdim=True))
                 lens = torch.cat(rows).cpu().save()                 # [n_layers, vocab] or [n_layers, 1]
         be.remember_edit(key, edit)
@@ -212,7 +213,7 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
     blocks = model.model.layers
     n = len(blocks)
     idx = None if read is None else tuple(i % n for i in read)
-    exporting = be.export_dir is not None and not check
+    exporting = be.export_dir is not None and (not check or idx is not None)
     key = ("activation_harvest", None if layer is None else layer % n, idx, exporting)
     # The harvest blocks are in the vectorized form as written (per-token values, converted and
     # exported or saved), so one block serves both kinds of edit. The keyword is passed only when
@@ -231,7 +232,8 @@ def activation_harvest(be, model, units, *, layer=None, export=True, residual=No
             be.remember_edit(key, edit)
         saves = be.run_edit(model, units)
         be.export_flush(model)
-        return exported_rows([s["acts"] for s in saves], be.export_dir, layered=idx is not None)
+        res = exported_rows([s["acts"] for s in saves], be.export_dir, layered=idx is not None)
+        return res.materialize() if check else res
     if not _ensure(be, key):
         with model.edit(name=EDIT, **form) as (tracer, edit):
             if idx is None:
@@ -351,8 +353,8 @@ def steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, scale_by="
     return torch.cat([s["logits"][-1:].float().cpu() for s in saves])        # [B, vocab]
 
 
-@cell("gen_steering", family="llama", backend="nnsight_opt")
-def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
+@cell("gen_steering", family="*", backend="nnsight_opt")
+def gen_steering(be, model, m, units, *, layer=8, target=" Rome", alpha=6.0, new_tokens=8,
                  scale_by="mean_norm", layers=None, check=False):
     """A timed call returns the tokens each steered request generated, `[new_tokens, B, 1]`; a
     check call's edit also saves each step's engine logits, `[new_tokens, B, vocab]`. At `alpha=0`
@@ -362,16 +364,20 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
     attach = be.attach
-    idx = _idx(model, layer, layers)
+    view = m.for_backend("vllm_sync")
+    all_blocks = view.blocks(model)
+    n = len(all_blocks)
+    idx = tuple(i % n for i in ((layer,) if layers is None else layers))
     share = alpha / len(idx)
     key = ("gen_steering", idx, target, alpha, scale_by, check, attach)
     if not _ensure(be, key):
         import nnsight
 
         unit = checkpoint_direction(checkpoint_of(model), resolve_token(model.tokenizer, target))
-        blocks = [model.model.layers[i] for i in idx]
+        blocks = [all_blocks[i] for i in idx]
+        head = view.head(model)
         if be.vectorized:
-            unit = unit.to(model.lm_head.weight.dtype)               # one cast, outside the edit
+            unit = unit.to(head.weight.dtype)                        # one cast, outside the edit
             with model.edit(name=EDIT, vectorized=True) as (tracer, edit):
                 if check:
                     rows = nnsight.save([])
@@ -392,7 +398,7 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
                     if check:
                         rows.append(model.logits[-1:].cpu())
         elif attach and alpha != 0:
-            dtype = model.lm_head.weight.dtype
+            dtype = head.weight.dtype
             steer_op = be.ensure_attached(
                 model, ("steer_op", target, float(share), str(dtype)),
                 lambda: SteerOp(unit.to(dtype=dtype), share), rows="token",
@@ -439,13 +445,13 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
     return torch.stack([_steps(s["rows"], new_tokens) for s in saves], dim=1)   # [new_tokens, B, vocab]
 
 
-def _monitor_peaks(be, model, prompts, *, probe_layer, condition, probe, token_id, new_tokens):
+def _monitor_peaks(be, model, view, prompts, *, probe_layer, condition, probe, token_id, new_tokens):
     """Each prompt's peak monitor score over an unsteered `new_tokens`-step decode, `[N]`, from a
     read-only edit installed for this measurement and cleared after it."""
     import nnsight
 
-    early = model.model.layers[probe_layer]
-    norm, head = model.model.norm, model.lm_head
+    early = view.blocks(model)[probe_layer]
+    norm, head, processor = view.norm(model), view.head(model), view.logits_processor(model)
     be.clear_edit()
     with model.edit(name=EDIT) as (tracer, edit):
         scores = nnsight.save([])
@@ -458,7 +464,7 @@ def _monitor_peaks(be, model, prompts, *, probe_layer, condition, probe, token_i
                     probe_d = probe.to(device=row.device)
                 scores.append((row.float() @ probe_d).cpu())
             else:
-                lens = model.logits_processor(head, norm(row))
+                lens = processor(head, norm(row))
                 scores.append(lens[0, token_id:token_id + 1].float().cpu())
     be.remember_edit(("monitor_peaks", probe_layer, condition), edit)
     saves = be.run_edit(model, prompts, max_tokens=new_tokens)
@@ -466,8 +472,8 @@ def _monitor_peaks(be, model, prompts, *, probe_layer, condition, probe, token_i
     return torch.tensor([float(torch.cat(s["scores"]).max()) for s in saves])
 
 
-@cell("conditional_gen_monitor", family="llama", backend="nnsight_opt")
-def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+@cell("conditional_gen_monitor", family="*", backend="nnsight_opt")
+def conditional_gen_monitor(be, model, m, units, *, probe_layer, layer, new_tokens, target=" Rome",
                             alpha=6.0, monitor=True, trigger_rate=0.5,
                             calibrate_on="counterfact:32", condition="probe", check=False):
     """An installed edit runs the monitor at every forward of each request: the newest row's
@@ -481,6 +487,7 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
     if not monitor and not check:
         be.clear_edit()
         return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
+    view = m.for_backend("vllm_sync")
     tau = token_id = unit = probe = None
     if monitor:
         check_monitor(probe_layer, layer, condition)
@@ -489,16 +496,16 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
         probe = probe_vector(unit.shape[0])
         tau = calibrated_threshold(
             be, model, (probe_layer, condition, target, trigger_rate, new_tokens, calibrate_on),
-            trigger_rate, functools.partial(_monitor_peaks, be, model, probe_layer=probe_layer,
+            trigger_rate, functools.partial(_monitor_peaks, be, model, view, probe_layer=probe_layer,
                                             condition=condition, probe=probe, token_id=token_id,
                                             new_tokens=new_tokens))
     attach = be.attach
     key = ("conditional_gen_monitor", monitor, probe_layer, layer, condition, target, alpha, tau,
            check, attach)
     if not _ensure(be, key):
-        blocks = model.model.layers
+        blocks = view.blocks(model)
         early, late = blocks[probe_layer], blocks[layer]
-        norm, head = model.model.norm, model.lm_head
+        norm, head, processor = view.norm(model), view.head(model), view.logits_processor(model)
         if be.vectorized:
             # One worker runs the step for every request, so a request's branch is a
             # `torch.where`: the late layer is read for all and an untriggered request adds zero.
@@ -512,7 +519,7 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
                         if condition == "probe":
                             score = (row.float() @ probe.to(device=row.device))[0]
                         else:
-                            score = model.logits_processor(head, norm(row))[0, token_id].float()
+                            score = processor(head, norm(row))[0, token_id].float()
                         o = late.output
                         direction = unit.to(device=o[0].device, dtype=o[0].dtype)
                         stream = o[0][-1:] + o[1][-1:]
@@ -523,7 +530,7 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
                     if check:
                         rows.append(model.logits[-1:].cpu())
         elif attach and monitor:
-            dtype = model.lm_head.weight.dtype
+            dtype = head.weight.dtype
             steer_log_op = be.ensure_attached(
                 model, ("steer_log_op", target, float(alpha), str(dtype)),
                 lambda: SteerOp(unit.to(dtype=dtype), alpha, return_log=True), rows="token",
@@ -547,7 +554,7 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
                     if condition == "probe":
                         fired = bool(gate_op(out[0][-1:], out[1][-1:])[0])
                     else:
-                        logits = model.logits_processor(head, norm(sum_last(out[0][-1:], out[1][-1:])))
+                        logits = processor(head, norm(sum_last(out[0][-1:], out[1][-1:])))
                         fired = bool(gate_op(logits)[0])
                     if fired:                                         # this request's own branch
                         o = late.output
@@ -569,7 +576,7 @@ def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens,
                                 probe_d = probe.to(device=row.device)
                             score = (row.float() @ probe_d)[0]
                         else:
-                            score = model.logits_processor(head, norm(row))[0, token_id].float()
+                            score = processor(head, norm(row))[0, token_id].float()
                         if score > tau:                               # this request's own branch
                             o = late.output
                             if direction is None:
