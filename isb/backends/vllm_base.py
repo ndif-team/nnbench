@@ -1,16 +1,34 @@
 """Shared engine-config base for the vLLM backends.
 
 The two vLLM backends, in-process async and in-process sync, differ only in how they run a trace
-(on an event loop or in the caller's frame). They share the same vLLM *engine config*: the
-precision `dtype`, and `trust_remote_code` (which permits vLLM to READ an auto_map repo's config,
-e.g. NemotronH — the native impl runs, no remote modeling is executed). The driver splats a case's
-`vllm_kwargs` into ANY of their constructors, so they must accept ONE signature for that config —
-defining it here means a new shared knob can't be added to one backend and silently rejected by the
-others (the inconsistency this base exists to prevent).
+(on an event loop or in the caller's frame). They share the same vLLM *engine config*: precision,
+parallelism (`tensor_parallel_size`, `pipeline_parallel_size`, `enable_expert_parallel`), and
+SOMNA runtime options (`taps`, `coalesce`, `export_store`, `compilation_config`).
+
+An `export_store` engine writes exports to a fresh directory under `export_dir`, else under
+`$ISB_EXPORT_DIR`, else `/scratch/isb-exports` when `/scratch` is writable, else the system
+temporary directory; the directory is removed at teardown.
 """
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
+
 from .base import Backend
+
+
+def _fresh_export_dir(base: str | None) -> str:
+    """A new directory for one engine's export files, under `base` or the module's fallbacks."""
+    base = base or os.environ.get("ISB_EXPORT_DIR")
+    if base is None:
+        for candidate in ("/scratch", "/output"):
+            if os.access(candidate, os.W_OK):
+                base = f"{candidate}/isb-exports"
+                break
+    if base is not None:
+        os.makedirs(base, exist_ok=True)
+    return tempfile.mkdtemp(prefix="isb-exports-", dir=base)
 
 
 class VLLMBackend(Backend):
@@ -21,27 +39,43 @@ class VLLMBackend(Backend):
 
     def __init__(self, dtype: str | None = None, trust_remote_code: bool = False,
                  max_model_len: int | None = None, tokenizer: str | None = None,
-                 enable_prefix_caching: bool | None = None):
-        # dtype: None runs vLLM's default (bf16 for GPT-2); "float32" matches HF's precision.
+                 enable_prefix_caching: bool | None = None,
+                 pipeline_parallel_size: int = 1,
+                 enable_expert_parallel: bool = False,
+                 taps: tuple[str, ...] | list[str] = (),
+                 coalesce: bool | None = None,
+                 export_store: bool = False,
+                 export_dir: str | None = None,
+                 materialize_exports: bool = False,
+                 compilation_config: dict | None = None):
         self.dtype = dtype
-        # trust_remote_code: lets vLLM read a repo whose config declares custom code (auto_map). The
-        # remote modeling is never executed (vLLM uses its native impl) — needed by NemotronH, arrives
-        # via the model row's vllm_kwargs (isb/models.py).
         self.trust_remote_code = trust_remote_code
-        # max_model_len: caps the KV reservation so big weights + KV fit; a per-model requirement
-        # (the model row) or per-run choice (RunConfig), meaningful to every vLLM venue, so it lives here
-        # per this base's one-signature rule.
         self.max_model_len = max_model_len
-        # tokenizer: an explicit path/repo for the tokenizer when it differs from the weights repo
-        # (e.g. a shared weights cache whose tokenizer files are unwritable-by-us); forwarded to
-        # vLLM's own `tokenizer=` engine arg.
         self.tokenizer = tokenizer
-        # enable_prefix_caching: None keeps vLLM's default (on). vLLM keys cached KV blocks by token
-        # content only, so a prompt of 17+ tokens seen before skips its cached prefix — nnsight hooks
-        # never see those positions, and the KV may come from an earlier *intervened* run.
         self.enable_prefix_caching = enable_prefix_caching
+        self.pipeline_parallel_size = pipeline_parallel_size
+        self.enable_expert_parallel = enable_expert_parallel
+        self.taps = tuple(taps) if taps else ()
+        self.coalesce = coalesce
+        self.export_store = export_store
+        self.export_dir = export_dir
+        self.materialize_exports = materialize_exports
+        self.compilation_config = compilation_config
+        self._export_dir: str | None = None
+
+    def _apply_runtime_env(self) -> None:
+        """Apply worker-inherited SOMNA environment toggles before `VLLM(...)` spawns workers."""
+        if self.coalesce is not None:
+            os.environ["NNSIGHT_VLLM_COALESCE"] = "1" if self.coalesce else "0"
+
+    def _cleanup_export_dir(self) -> None:
+        if self._export_dir is not None:
+            shutil.rmtree(self._export_dir, ignore_errors=True)
+            self._export_dir = None
+
     def _engine_kwargs(self) -> dict:
         """vLLM engine kwargs shared by the in-process backends — fed to nnsight's `VLLM(...)`."""
+        self._apply_runtime_env()
         kw: dict = {}
         if self.dtype is not None:
             kw["dtype"] = self.dtype
@@ -53,4 +87,16 @@ class VLLMBackend(Backend):
             kw["tokenizer"] = self.tokenizer
         if self.enable_prefix_caching is not None:
             kw["enable_prefix_caching"] = self.enable_prefix_caching
+        if self.pipeline_parallel_size > 1:
+            kw["pipeline_parallel_size"] = self.pipeline_parallel_size
+        if self.enable_expert_parallel:
+            kw["enable_expert_parallel"] = True
+        if self.taps:
+            kw["taps"] = list(self.taps)
+        if self.export_store:
+            if self._export_dir is None:
+                self._export_dir = _fresh_export_dir(self.export_dir)
+            kw["export_dir"] = self._export_dir
+        if self.compilation_config is not None:
+            kw["compilation_config"] = dict(self.compilation_config)
         return kw

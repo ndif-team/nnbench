@@ -1,6 +1,7 @@
 """Workloads (design.md §12.16): one per methodology, plus one per further question a methodology
 answers (`steering_layers`, `activation_harvest_layers`: cost against the number of layers),
-naming no model and no system.
+naming no model and no system. A module may hold several related methodologies' workloads
+(kernel_slice_inspect: the attention, recurrent-state and routed-expert slices).
 
 `instantiate(workload, model)` (isb/sweep/spec.py) resolves one on a model from isb/models.py; a
 resolved case is named `<workload>/<model>` (plus `@<data>` when the data is rebound).
@@ -10,20 +11,24 @@ from .activation_harvest import activation_harvest, activation_harvest_layers
 from .activation_patching import activation_patching
 from .attention_pattern import attention_pattern
 from .attribution_patching import attribution_patching
+from .conditional_gen_monitor import conditional_gen_monitor
 from .das import das
 from .gen_capture import gen_capture
 from .gen_patching import gen_patching
 from .gen_steering import gen_steering
 from .jacobian_collect import jacobian_collect
 from .jacobian_lens import jacobian_lens
+from .kernel_slice_inspect import attention_slice, moe_expert_slice, recurrent_state_slice
 from .logit_lens import logit_lens
+from .probe_readout import probe_readout
 from .residual_readout import residual_readout
 from .steering import steering, steering_layers
 
 WORKLOADS = {w.name: w for w in (
     logit_lens, jacobian_lens, steering, gen_steering, activation_patching, gen_patching, ablation,
     attention_pattern, attribution_patching, das, jacobian_collect, activation_harvest, gen_capture,
-    residual_readout, steering_layers, activation_harvest_layers,
+    residual_readout, steering_layers, activation_harvest_layers, conditional_gen_monitor,
+    attention_slice, recurrent_state_slice, moe_expert_slice, probe_readout,
 )}
 
 

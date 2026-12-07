@@ -1603,6 +1603,21 @@ Qwen3.5-4B Jacobian lens, with the layer band it covers). The worker checks the 
 the loaded model and fails loudly on a mismatch. `isb/profiles.py` keeps only the torch helpers
 (`_resid`, `_untuple`) and reads `FAMILIES`.
 
+**Checkpoint components and the slice and monitor workloads (2026-11-28).** A `Model` row lists
+the block components its checkpoint has beyond its family's: `recurrent` (Gated DeltaNet or Mamba-2
+layers: Qwen3.5-4B, both Nemotron 3 Nano checkpoints) and `moe` (routed experts: the 30B-A3B alone,
+the 4B being dense). `Row.requires` binds against the family's and the checkpoint's components
+together. Five workloads use this and the existing regimes: `conditional_gen_monitor` (a probe at
+0.35 depth decides per request and decode step whether 0.65 depth is steered; the threshold is
+calibrated on the regime's prompts so a stated fraction is ever flagged), `attention_slice`,
+`recurrent_state_slice` and `moe_expert_slice` (one module, `kernel_slice_inspect`: a fixed-shape
+slice of a value an inference kernel computes inside a block, with `Unsupported` and its source
+reason for a slice a system's public interface does not serve), and `probe_readout` (a linear
+probe, an SAE encoder, or an EMA over the token span, applied where the stream is read;
+`residual_readout` keeps its six layer-count rows). The `somna_osdi` suite runs them with the
+steering, harvest, lens, patching and ablation workloads. A load regime issues one workload's
+units, so traffic that mixes monitored and plain requests is not expressible in a suite.
+
 **Instantiation.** `instantiate(workload, model, data=None, regimes=None, timing=None)` produces
 the resolved `CellConfig`. It resolves depths, checks absolute indices against the layer count,
 resolves asset references, and drops each row whose requirements (a component or an asset) the

@@ -32,7 +32,10 @@ import torch
 import torch.nn.functional as F
 
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
+from isb.methodologies.kernel_slice_inspect import window_slice
 from isb.methodologies.registry import Unsupported, cell
+from isb.methodologies.conditional_gen_monitor import calibrated_threshold
+from isb.methodologies.probe_readout import seeded_rows
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
 from isb.data import locate
 
@@ -43,6 +46,11 @@ _GREEDY = {"temperature": 0.0, "top_p": 1.0}
 
 # Whether the installed release captures the attention kernel's query and key (`output_qk`).
 _QK = tuple(map(int, metadata.version("vllm-lens").split(".")[:2])) >= (1, 3)
+_NO_QK = ("vLLM-Lens 1.2.1 hooks only decoder layers (`_worker_ext.py`, `install_hooks`: "
+          "register_forward_pre_hook/register_forward_hook on each layer of `_get_layers`) and "
+          "hands a hook the layer's hidden-state slice; it has no capture of the attention "
+          "module's query and key (Q/K capture, `output_qk` and `vllm_lens/attention.py`, arrives "
+          "in 1.3.0)")
 
 
 def _rank0():
@@ -531,11 +539,7 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
     call, their log like the reference's, a zero probability floored at the dtype's smallest
     normal first. 1.2.1 has no capture inside a layer."""
     if not _QK:
-        raise Unsupported("vLLM-Lens 1.2.1 hooks only decoder layers (`_worker_ext.py`, "
-                          "`install_hooks`: register_forward_pre_hook/register_forward_hook on "
-                          "each layer of `_get_layers`) and hands a hook the layer's hidden-state "
-                          "slice; it has no capture of the attention module's query and key (Q/K "
-                          "capture, `output_qk` and `vllm_lens/attention.py`, arrives in 1.3.0)")
+        raise Unsupported(_NO_QK)
     from vllm import SamplingParams
     from vllm_lens.attention import attention_patterns
 
@@ -597,3 +601,192 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True, check=False
             raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}")
         rows.append(steps)
     return torch.stack(rows, dim=1)                              # [new_tokens, B, d] or [.., B, 1]
+
+
+@cell("attention_slice", family="llama", backend="vllm_lens")
+def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
+    """The attention-pattern cell's read at one layer (`output_qk`, replayed on the client by
+    `vllm_lens.attention.attention_patterns` as `(n_heads, n_prompt, n_prompt)`), then head
+    `head`'s last-query row over the last `window` keys, `[B, window]`: the replay returns whole
+    patterns, so the slice is taken on the client. `export=False` is the plain request's token."""
+    if not export:
+        return _generated_tokens(model, units)
+    if not _QK:
+        raise Unsupported(_NO_QK)
+    from vllm import SamplingParams
+    from vllm_lens.attention import attention_patterns
+
+    at = layer % model.n_layers
+    params = SamplingParams(max_tokens=1, min_tokens=1, **_GREEDY, extra_args={"output_qk": [at]})
+    outs = model.llm.generate(list(units), params, use_tqdm=False)
+    return torch.stack([window_slice(attention_patterns(out.activations, layer=at)[head, -1],
+                                     window) for out in outs])
+
+
+def _on_device(held, h, **tensors):
+    """`tensors` moved onto `h`'s device once per hook payload and kept in `held`."""
+    if not held:
+        held.update({name: t.to(h.device) for name, t in tensors.items()})
+    return held
+
+
+def _score_fn(probe):
+    """A read-only Hook function: the probe's score of the request's newest row at every forward."""
+    held = {}
+
+    def read(ctx, h):
+        if _rank0():
+            on = _on_device(held, h, probe=probe)
+            _append(ctx, "scores", float(h[-1].float() @ on["probe"]))
+    return read
+
+
+def _monitor_fn(probe_layer, layer, probe, tau, direction, alpha, lens, last):
+    """The conditional monitor as one Hook function on the probed layer, the steered layer and
+    (for a check call) `last`. `ctx.saved` is the request's own and persists across the layers of
+    a forward (`_helpers/types.py`, `HookContext`: "Created per (hook, request) pair. `saved`
+    persists across layers"), so the flag set at the probed layer decides that request's write at
+    the steered one. Every tensor-parallel rank sees the same replicated stream and takes the same
+    branch; the log and the readouts are kept on rank 0. The probe and the direction move onto
+    the GPU once per hook payload."""
+    held = {}
+
+    def monitor(ctx, h):
+        on = _on_device(held, h, probe=probe, direction=direction)
+        if ctx.layer_idx == probe_layer:
+            ctx.saved["fired"] = bool(h[-1].float() @ on["probe"] > tau)
+            if lens and _rank0():
+                _append(ctx, "tops", _unembed(ctx, h[-1:]).argmax(-1).cpu())
+            return None
+        if ctx.layer_idx == layer and ctx.saved.get("fired"):
+            steered = h.clone()
+            steered[-1] = h[-1] + (alpha * h[-1].norm()) * on["direction"].to(h.dtype)
+            if _rank0():
+                _append(ctx, "log", steered[-1:].cpu())
+            return steered
+        if ctx.layer_idx == last and _rank0():
+            _append(ctx, "rows", _readout(ctx, h))
+        return None
+    return monitor
+
+
+def monitor_hook(be, model, *, probe_layer, layer, target, alpha, trigger_rate, calibrate_on,
+                 early_lens, new_tokens):
+    """The monitor's Hook function (`_monitor_fn`) for these parameters, built once per loaded
+    engine and kept on `model.steers`; the first build calibrates the threshold."""
+    last = model.n_layers - 1
+    if not probe_layer < layer < last:
+        raise ValueError(f"the probe layer {probe_layer} must come before the steered layer "
+                         f"{layer}, and both before the read-out layer {last}")
+    key = ("conditional_gen_monitor", probe_layer, layer, target, alpha, trigger_rate,
+           calibrate_on, early_lens, new_tokens)
+    if key not in model.steers:
+        from isb.data import DataRef, load_data
+
+        direction = _direction(model, resolve_token(model.tokenizer, target))
+        probe = seeded_rows(direction.shape[0], 1)[0]
+
+        def peaks():
+            name, _, count = calibrate_on.partition(":")
+            prompts, _ = load_data(DataRef(name, int(count)))
+            saved = _hooked(model, prompts, [_score_fn(probe)] * len(prompts), [probe_layer],
+                            max_tokens=new_tokens)
+            return torch.tensor([max(s["scores"]) for s in saved])
+
+        tau = calibrated_threshold(be, model, key, trigger_rate, peaks)
+        model.steers[key] = _monitor_fn(probe_layer, layer, probe, tau, direction, alpha,
+                                        early_lens, last)
+    return model.steers[key]
+
+
+@cell("conditional_gen_monitor", family="llama", backend="vllm_lens")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", early_lens=False, check=False):
+    """The monitor (isb/methodologies/conditional_gen_monitor.py has the semantics) as a Hook on
+    the probed and the steered layer over a greedy `new_tokens`-step decode: a post-hook sees its
+    request's slice of the summed stream at every forward and a returned tensor replaces it, so
+    the hook scores the newest row at `probe_layer` and, for a request over the threshold, returns
+    the stream with that row steered at `layer`. The threshold comes from one read-only hooked
+    decode of the `calibrate_on` prompts (`_score_fn`). A timed call returns the generated tokens,
+    `[new_tokens, B, 1]`; a check call also reads each step's next-token logits at the last layer,
+    `[new_tokens, B, vocab]`. With the monitor off a timed call is the plain request."""
+    from vllm_lens import Hook
+
+    last = model.n_layers - 1
+    if not monitor:
+        if not check:
+            return _generated_tokens(model, units, new_tokens=new_tokens).t().unsqueeze(-1)
+        return _steps(_hooked(model, units, [_read_last(last)] * len(units), [last],
+                              max_tokens=new_tokens), new_tokens)
+    fn = monitor_hook(be, model, probe_layer=probe_layer, layer=layer, target=target,
+                      alpha=alpha, trigger_rate=trigger_rate, calibrate_on=calibrate_on,
+                      early_lens=early_lens, new_tokens=new_tokens)
+    if not check:
+        extra = {"apply_hooks": [Hook(fn=fn, layer_indices=[probe_layer, layer])]}
+        return _generated_tokens(model, units, extra, new_tokens=new_tokens).t().unsqueeze(-1)
+    saved = _hooked(model, units, [fn] * len(units), [probe_layer, layer, last],
+                    max_tokens=new_tokens)
+    return _steps(saved, new_tokens)                                 # [new_tokens, B, vocab]
+
+
+def _probe_weights(model, operator, width):
+    """The probe's `[width, d]` rows in the engine's dtype, the operator's cast on the worker done
+    once on the host, or None for the operators that use none (`none`, and `attention_pool`, whose
+    seeded module the worker builds itself)."""
+    if operator in ("none", "attention_pool"):
+        return None
+    return seeded_rows(_direction(model, 0).shape[0], width).to(model.dtype)
+
+
+def _probe_fn(operator, weights, decay, width=2, heads=8, values=64):
+    """The probe operator as a Hook function on the request's token slice `h`, `[tokens, d]`
+    (isb/methodologies/probe_readout.py has the definitions): the last row for the row-independent
+    operators, the decayed sum or attention pool over the span for the span operators. The
+    weights move onto the GPU once per hook payload."""
+    from isb.methodologies.probe_readout import apply_operator, probe_module
+
+    held = {}
+
+    def read(ctx, h):
+        if not _rank0():
+            return
+        if operator == "none":
+            ctx.saved["probe"] = h[-1:].cpu()
+            return
+        if operator == "attention_pool":
+            pool, _ = probe_module(h.shape[-1], operator, width=width, heads=heads, values=values)
+            ctx.saved["probe"] = pool(h, sizes=[h.shape[0]]).cpu()
+            return
+        on = _on_device(held, h, weights=weights)
+        out = apply_operator(h, on["weights"].to(h.dtype), operator=operator, decay=decay,
+                             last=lambda t: t[-1:], heads=heads, values=values)
+        ctx.saved["probe"] = out.cpu()
+    return read
+
+
+@cell("probe_readout", family="llama", backend="vllm_lens")
+def probe_readout(be, model, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64):
+    """The operator inside a Hook on the one layer, on the worker, so only its `[1, width]` result
+    comes back per request (the baseline returns the last row itself)."""
+    if operator not in ("none", "linear", "sae", "ema", "attention_pool"):
+        raise ValueError(f"unknown probe operator {operator!r}")
+    fn = _probe_fn(operator, _probe_weights(model, operator, width), decay, width=width,
+                   heads=heads, values=values)
+    at = layer % model.n_layers
+    saved = _hooked(model, units, [fn] * len(units), [at])
+    return torch.cat([s["probe"] for s in saved])                    # [B, width] or [B, d]
+
+
+def _stream_and_qk_only(be, model, m, units, **params):
+    raise Unsupported("vLLM-Lens hooks and captures the decoder layers' residual stream "
+                      "(`_worker_ext.py`: 1.2.1 `_get_layers`, 1.3.0 `_discover_layer_modules`) "
+                      "and, from 1.3.0, the attention kernel's query and key (`output_qk`); 1.3.0 "
+                      "uses vLLM's `MambaBase` only to find decoder blocks and ignores `FusedMoE` "
+                      "(`_decoder_mixer_types`), so no capture reaches a recurrent layer's state or "
+                      "a routed-expert block's router or experts")
+
+
+for _methodology in ("recurrent_state_slice", "moe_expert_slice"):
+    cell(_methodology, family="*", backend="vllm_lens")(_stream_and_qk_only)

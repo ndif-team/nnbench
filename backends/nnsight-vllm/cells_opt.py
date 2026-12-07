@@ -27,6 +27,7 @@ Registered for family "llama" (vLLM Qwen2 paths `model.layers`, `model.norm`, `l
 Jacobian lens for every family through its profile. Outputs carry the unit axis at dim -2.
 """
 import functools
+import inspect
 import types
 
 import torch
@@ -45,6 +46,13 @@ def _ensure(be, key):
         return True
     be.clear_edit()
     return False
+
+
+def _uncached(model):
+    """`model.edit` options for a block that reads earlier prompt positions or writes only at some
+    steps: `cache=False` makes its requests recompute their whole prompt under
+    `enable_prefix_caching=True` (an nnsight without the option has no per-edit prefix cache)."""
+    return {"cache": False} if "cache" in inspect.signature(model.edit).parameters else {}
 
 
 def _steps(rows, new_tokens):
@@ -93,6 +101,58 @@ def residual_readout(be, model, units, *, layers):
         be.remember_edit(key, edit)
     saves = be.run_edit(model, units)
     return torch.stack([s["stream"] for s in saves], dim=1)     # [n_layers, B, d]
+
+
+def _last_row(t):
+    return t[-1:, :]
+
+
+@cell("probe_readout", family="llama", backend="nnsight_opt")
+def probe_readout(be, model, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64):
+    """The probe operator (isb/methodologies/probe_readout.py, `apply_operator`) as an installed
+    edit on the fused stream `out[0] + out[1]` after `layer`. On SOMNA engines supporting
+    `model.attach`, the probe module is attached once per engine so concurrent requests coalesce
+    into one call; otherwise the seeded weights ride the installed edit once."""
+    from isb.methodologies.probe_readout import (apply_operator, ensure_attached, probe_module,
+                                                 seeded_rows)
+
+    blocks = model.model.layers
+    at = layer % len(blocks)
+    key = ("probe_readout", at, operator, width, decay, heads, values)
+    if not _ensure(be, key):
+        block, head = blocks[at], model.lm_head
+        d = head.weight.shape[-1]
+        attached = None
+        held = None
+        if operator != "none":
+            attached = ensure_attached(
+                be, model, ("opt_probe", d, operator, width, decay, heads, values),
+                lambda: probe_module(d, operator, width=width, decay=decay, heads=heads,
+                                     values=values),
+            )
+            if attached is None:
+                held = types.SimpleNamespace(weights=seeded_rows(d, width).to(
+                    dtype=head.weight.dtype))
+        span = operator in ("ema", "attention_pool")             # reads every prompt row
+        with model.edit(name=EDIT, **(_uncached(model) if span else {})) as (tracer, edit):
+            out = block.output
+            stream = out[0] + out[1]                             # [tokens, d]
+            if operator == "none":
+                probe = _last_row(stream).cpu().save()
+            elif attached is not None:
+                envoy = getattr(model, attached)
+                inp = _last_row(stream) if operator in ("linear", "sae") else stream
+                probe = envoy(inp).cpu().save()
+            else:
+                if held.weights.device != stream.device:         # this worker's first request
+                    held.weights = held.weights.to(stream.device)
+                probe = apply_operator(stream, held.weights, operator=operator, decay=decay,
+                                       last=_last_row, heads=heads, values=values).cpu().save()
+        be.remember_edit(key, edit)
+    saves = be.run_edit(model, units)
+    # a span module's coalesced call hands each request `[width]`, the others `[1, width]`
+    return torch.cat([s["probe"].reshape(1, -1) for s in saves])   # [B, width] or [B, d]
 
 
 @cell("activation_harvest", family="llama", backend="nnsight_opt")
@@ -225,6 +285,101 @@ def gen_steering(be, model, units, *, layer=8, target=" Rome", alpha=6.0, new_to
                     else:
                         scale = stream.norm(dim=-1, keepdim=True)
                     out[0][:] += (alpha * scale) * direction
+                if check:
+                    rows.append(model.logits[-1:].clone())
+        be.remember_edit(key, edit)
+    if not check:                                                 # [new_tokens, B, 1]
+        return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
+    saves = be.run_edit(model, units, max_tokens=new_tokens)
+    return torch.stack([_steps(s["rows"], new_tokens) for s in saves], dim=1)   # [new_tokens, B, vocab]
+
+
+def _probe_score(probe, attached, model, newest):
+    """The probe's fp32 score of the newest row `[1, d]`: the attached probe module's call when
+    the engine holds one (shared between the requests of a step), else a matmul with `probe`."""
+    if attached is not None:
+        return getattr(model, attached)(newest.float()).reshape(-1)
+    return newest.float() @ probe.to(newest.device)
+
+
+def _peak_scores(be, model, early, probe, attached, *, calibrate_on, new_tokens):
+    """Each `calibrate_on` prompt's highest probe score over an unsteered decode, `[N]`: a
+    read-only edit installed for one `generate` over those prompts, then cleared."""
+    import nnsight
+    from isb.data import DataRef, load_data
+
+    name, _, count = calibrate_on.partition(":")
+    prompts, _ = load_data(DataRef(name, int(count)))
+    with model.edit(name=EDIT) as (tracer, edit):
+        scores = nnsight.save([])
+        for _ in tracer.all():
+            out = early.output
+            newest = out[0][-1:] + out[1][-1:]
+            scores.append(_probe_score(probe, attached, model, newest).cpu())
+    be.remember_edit(("conditional_gen_monitor calibration",), edit)
+    saves = be.run_edit(model, prompts, max_tokens=new_tokens)
+    be.clear_edit()
+    return torch.stack([torch.cat(s["scores"]).amax() for s in saves])
+
+
+@cell("conditional_gen_monitor", family="llama", backend="nnsight_opt")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", early_lens=False, check=False):
+    """The monitor as one installed edit (isb/methodologies/conditional_gen_monitor.py has the
+    semantics): each request's own copy of the block probes the newest token's fused stream at
+    `probe_layer` on the prefill and every decode step and, when the score exceeds the threshold,
+    adds the steer to that token at `layer` in place and appends the steered stream to the
+    request's `log`. The threshold is calibrated by a read-only edit before this one is installed.
+    A timed call returns the tokens each request generated, `[new_tokens, B, 1]`; a check call's
+    edit also saves each step's engine logits, `[new_tokens, B, vocab]`. With the monitor off a
+    timed call is the plain generation, with no edit installed."""
+    if not monitor and not check:
+        be.clear_edit()
+        return be.run_edit(model, units, max_tokens=new_tokens, tokens=True).T.unsqueeze(-1)
+    key = ("conditional_gen_monitor", probe_layer, layer, target, alpha, monitor, trigger_rate,
+           calibrate_on, early_lens, new_tokens, check)
+    if not _ensure(be, key):
+        import nnsight
+        from isb.methodologies.conditional_gen_monitor import calibrated_threshold
+        from isb.methodologies.probe_readout import TokenLinearProbe, ensure_attached, seeded_rows
+
+        early, late = model.model.layers[probe_layer], model.model.layers[layer]
+        norm, head = model.model.norm, model.lm_head
+        tau = unit = probe = attached = None
+        if monitor:
+            if not probe_layer < layer:
+                raise ValueError(f"the probe layer {probe_layer} must come before the steered "
+                                 f"layer {layer}")
+            unit = checkpoint_direction(checkpoint_of(model),
+                                        resolve_token(model.tokenizer, target))
+            d = unit.shape[0]
+            probe = seeded_rows(d, 1)[0]
+            attached = ensure_attached(be, model, ("cond_monitor_probe", d),
+                                       lambda: (TokenLinearProbe(d, 1, relu=False), "token"))
+            tau = calibrated_threshold(
+                be, model, (probe_layer, calibrate_on, trigger_rate, new_tokens), trigger_rate,
+                functools.partial(_peak_scores, be, model, early, probe, attached,
+                                  calibrate_on=calibrate_on, new_tokens=new_tokens))
+        # writes only at the steps that fire: its requests recompute their prompt
+        with model.edit(name=EDIT, **_uncached(model)) as (tracer, edit):
+            log = nnsight.save([])
+            if early_lens:
+                tops = nnsight.save([])
+            if check:
+                rows = nnsight.save([])
+            for _ in tracer.all():                                # prefill and every decode step
+                if monitor:
+                    out = early.output
+                    newest = out[0][-1:] + out[1][-1:]
+                    if early_lens:
+                        tops.append(model.logits_processor(head, norm(newest)).argmax(-1).cpu())
+                    if _probe_score(probe, attached, model, newest).item() > tau:
+                        out = late.output
+                        stream = out[0][-1:] + out[1][-1:]
+                        direction = unit.to(device=out[0].device, dtype=out[0].dtype)
+                        out[0][-1:] += (alpha * stream.norm(dim=-1, keepdim=True)) * direction
+                        log.append((out[0][-1:] + out[1][-1:]).cpu())
                 if check:
                     rows.append(model.logits[-1:].clone())
         be.remember_edit(key, edit)

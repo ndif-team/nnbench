@@ -1,6 +1,9 @@
 """Activation harvesting cells (isb/methodologies/activation_harvest.py): what each engine's export
 contains. No GPU; fake backends serve the block output each engine serves, on a family whose module
 names differ from every bundled one."""
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -103,3 +106,42 @@ def test_vllm_baseline_returns_the_token_the_engine_sampled():
     model.samples = torch.tensor([[5]], dtype=torch.int32)    # the sampler's output for the step
     out = VLLM(_VLLM(), model, PROFILE, ["the cat sat"], export=False)
     assert out.dtype == torch.int32 and out.tolist() == [[5]]
+
+
+def test_export_store_timed_call_returns_handle_counts_and_a_check_call_reads_the_files(
+        monkeypatch, tmp_path):
+    import sys
+    import types
+
+    from isb.methodologies import activation_harvest as harvest
+
+    files = {("u0", 0): torch.ones(2, D), ("u0", 1): 2 * torch.ones(2, D),
+             ("u1", 0): 3 * torch.ones(3, D), ("u1", 1): 4 * torch.ones(3, D)}
+    read_from = []
+
+    def read(where, directory=None):
+        read_from.append(directory)
+        return files[where]
+
+    store = types.ModuleType("nnsight.modeling.vllm.store")
+    store.read = read
+    for name in ("nnsight", "nnsight.modeling", "nnsight.modeling.vllm"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "nnsight.modeling.vllm.store", store)
+    handles = [[("u0", 0), ("u0", 1)], [("u1", 0), ("u1", 1)]]
+    be = SimpleNamespace(materialize_exports=False, _export_dir=str(tmp_path))
+    timed = harvest._from_store(be, handles, [3, 7], [3, 7], check=False)
+    assert timed.dtype == torch.int64 and timed.tolist() == [[2], [2]] and not read_from
+    checked = harvest._from_store(be, handles, [3, 7], [3, 7], check=True)
+    assert checked.shape == (2, 5, D)                     # [n_layers, tokens, d], prompt order
+    assert checked[0, :, 0].tolist() == [1, 1, 3, 3, 3] and checked[1, :, 0].tolist() == [2, 2, 4, 4, 4]
+    assert set(read_from) == {str(tmp_path)}
+
+
+def test_export_dir_follows_the_option_then_the_environment(monkeypatch, tmp_path):
+    from isb.backends.vllm_base import _fresh_export_dir
+
+    chosen = _fresh_export_dir(str(tmp_path / "opt"))
+    assert Path(chosen).parent == tmp_path / "opt" and Path(chosen).is_dir()
+    monkeypatch.setenv("ISB_EXPORT_DIR", str(tmp_path / "env"))
+    assert Path(_fresh_export_dir(None)).parent == tmp_path / "env"

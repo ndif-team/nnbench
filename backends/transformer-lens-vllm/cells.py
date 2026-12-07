@@ -25,6 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
+from isb.methodologies.probe_readout import host_operator
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import CALIBRATED, resolve_token, calibrated_strengths
 from isb.data import locate
@@ -360,3 +361,53 @@ def attention_pattern(be, model, units, *, layers="all"):
 def gen_capture(be, model, units, *, layer, new_tokens, export=True):
     raise Unsupported("the vLLM driver runs one forward per call (max_new_tokens=1 only) and the "
                       "bridge has no generate(); a read at every decode step is not expressible")
+
+
+@cell("conditional_gen_monitor", family="llama", backend="transformer_lens")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", early_lens=False):
+    raise Unsupported("the vLLM driver runs one forward per call (max_new_tokens=1 only) and the "
+                      "bridge has no generate(), so no intervention spans a decode; and an "
+                      "intervention is a declarative `suppress`/`scale`/`add`/`set` with one "
+                      "width-shaped value per hook, fixed before the forward, which cannot depend "
+                      "on a value read in that forward (driver.py, `_validate_interventions`)")
+
+
+@cell("attention_slice", family="llama", backend="transformer_lens")
+def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
+    """No slice without the pattern: the attention-pattern cell's reason. `export=False` is the
+    documented token read."""
+    if not export:
+        return _next_token(be, model, units)
+    return attention_pattern(be, model, units, layers=[layer])
+
+
+@cell("probe_readout", family="llama", backend="transformer_lens")
+def probe_readout(be, model, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64):
+    """The bridge captures `blocks.{i}.hook_out` and has no operator on it, so the operator is user
+    code on the returned rows (isb/methodologies/probe_readout.py, `host_operator`): the last-token
+    row for the row-independent operators, every prompt token's row for the span operators."""
+    name = f"blocks.{layer % model.n_layers}.hook_out"
+
+    def last_rows():
+        return _last_rows(be, model, units, [name])[0]
+
+    def spans():
+        return [cache[name] for _, cache in _forward(be, model, units, [name], logits=False)]
+
+    return host_operator(operator, width, decay, last_rows=last_rows, spans=spans,
+                         heads=heads, values=values)
+
+
+def _no_overlay(be, model, m, units, **params):
+    raise Unsupported("the vLLM bridge's one overlay covers decoder-only attention models: "
+                      "\"Non-decoder-only architectures (Mamba SSM, T5 encoder-decoder, BERT, MoE "
+                      "per-expert) break the convention and would need their own overlays\" "
+                      "(transformer-lens 4.0.0, model_bridge/sources/vllm/overlays/"
+                      "decoder_only.py)")
+
+
+for _methodology in ("recurrent_state_slice", "moe_expert_slice"):
+    cell(_methodology, family="*", backend="transformer_lens")(_no_overlay)

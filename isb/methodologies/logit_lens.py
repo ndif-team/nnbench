@@ -1,7 +1,9 @@
 """Logit lens: the final norm and unembedding applied to each block's last-token residual stream.
 Family-generic; the profile `m` says where the blocks, norm and head live. `unembed` selects the
 projection: the model's head module (HF), vLLM's `logits_processor` (whole under tensor
-parallelism) or a matmul with the head weight (this rank's slice under TP). `residual` selects the
+parallelism), a matmul with the head weight (this rank's slice under TP) or, under pipeline
+parallelism, a matmul with `head.param("weight")` (the head is held on every stage from load; the
+logits processor runs only on the last). `residual` selects the
 stream read on vLLM's fused-residual families (`fused` = hidden + residual). A timed call returns
 each layer's top-1 token id, `[n_layers, B, 1]`, taken where the logits are computed (nnsight's
 docs/patterns/logit-lens.md saves the argmax inside the trace); a check call returns the lens
@@ -19,6 +21,18 @@ from .registry import cell
 timed_check_of("logit_lens")(top_tokens_match)
 
 
+def param_unembed(head, normed):
+    """`normed @ W.T` with the whole head weight `head.param("weight")`, the unembedding nnsight
+    documents under pipeline parallelism (docs/models/vllm-parallelism.md). Runs inside a trace."""
+    return F.linear(normed, head.param("weight"))
+
+
+def pipeline_unembed(be, unembed):
+    """`"param"` for the logits-processor unembed on a pipeline-parallel engine, else `unembed`."""
+    pipelined = getattr(be, "pipeline_parallel_size", 1) > 1    # only the vLLM backends set it
+    return "param" if pipelined and unembed == "logits_processor" else unembed
+
+
 def _lens_proxy(blocks, norm, head, *, layers, unembed, last_fn, residual="plain", processor=None,
                 top=False):
     """The stacked logit-lens proxy `[n_layers, B, vocab]`, or with `top` each layer's top-1 token
@@ -34,6 +48,8 @@ def _lens_proxy(blocks, norm, head, *, layers, unembed, last_fn, residual="plain
                 rows.append(processor(head, normed))
             elif unembed == "weight":
                 rows.append(F.linear(normed, head.weight))
+            elif unembed == "param":
+                rows.append(param_unembed(head, normed))
             else:
                 raise ValueError(f"unknown unembed {unembed!r}")
     return torch.stack([r.argmax(-1, keepdim=True) for r in rows] if top else rows, dim=0)
@@ -57,6 +73,9 @@ def logit_lens_vllm(be, model, m, units, *, layers="all", unembed="logits_proces
                     check=False):
     residual = residual if residual is not None else m.default_residual(be.name)
     record_resolved(residual=residual)
+    if pipeline_unembed(be, unembed) != unembed:
+        unembed = pipeline_unembed(be, unembed)
+        record_resolved(unembed=unembed)
 
     def build(rows):
         return _lens_proxy(m.blocks(model), m.norm(model), m.head(model), layers=layers,

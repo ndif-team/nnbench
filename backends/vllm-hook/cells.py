@@ -50,6 +50,7 @@ import uuid
 import torch
 
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
+from isb.methodologies.kernel_slice_inspect import window_slice
 from isb.methodologies.registry import Unsupported, cell
 from isb.data import locate
 
@@ -409,20 +410,14 @@ def residual_readout(be, model, units, *, layers):
     return _last_rows(model, units, [i % n for i in layers])
 
 
-@cell("attention_pattern", family="llama", backend="vllm_hook")
-def attention_pattern(be, model, units, *, layers="all", check=False):
-    """The last query's attention probabilities `[n_layers, B, n_heads, k_len]`: each request lists
-    the read layers in `output_qk` (attention modules numbered from 0), and the `attn_tracker`
-    analyzer rebuilds every head's probabilities over the prompt from the captured post-RoPE query
-    and keys (`compute_attention_from_qk`). A timed call returns them in the analyzer's dtype; a
-    check call returns their log, a probability that is zero in that dtype floored first at the
-    dtype's smallest normal, as in the HF cell."""
+def _qk_attention(model, units, idx):
+    """Each request's rebuilt attention, one `generate` whose requests list the layers `idx` in
+    `output_qk`: per request, `{attention module: {"attention": [heads, keys]}}` for the last
+    query (`compute_attention_from_qk`)."""
     from vllm import SamplingParams
 
     if model.worker != QK:
         raise _other_worker(model, QK, "Q/K capture")
-    n = model.n_layers
-    idx = list(range(n)) if layers == "all" else [i % n for i in layers]
     llm = model.llm
     params = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0, extra_args={"output_qk": idx})
     # MIA names a disk run by an argument; v0.2.0 keeps the last run's id on the engine object
@@ -437,14 +432,109 @@ def attention_pattern(be, model, units, *, layers="all", check=False):
         weights = llm.analyzer.compute_attention_from_qk(probes=outs[0].probes)
     if len(weights) != len(units):
         raise RuntimeError(f"reconstructed {len(weights)} requests' attention, expected {len(units)}")
+    return weights
+
+
+@cell("attention_pattern", family="llama", backend="vllm_hook")
+def attention_pattern(be, model, units, *, layers="all", check=False):
+    """The last query's attention probabilities `[n_layers, B, n_heads, k_len]`: each request lists
+    the read layers in `output_qk` (attention modules numbered from 0), and the `attn_tracker`
+    analyzer rebuilds every head's probabilities over the prompt from the captured post-RoPE query
+    and keys (`compute_attention_from_qk`). A timed call returns them in the analyzer's dtype; a
+    check call returns their log, a probability that is zero in that dtype floored first at the
+    dtype's smallest normal, as in the HF cell."""
+    n = model.n_layers
+    idx = list(range(n)) if layers == "all" else [i % n for i in layers]
+    weights = _qk_attention(model, units, idx)
     probs = [w[f"model.layers.{i}.self_attn.attn"]["attention"] for i in idx for w in weights]
     if check:
         probs = [torch.log(p.clamp_min(torch.finfo(p.dtype).tiny)) for p in probs]
     return torch.stack(probs).reshape(len(idx), len(units), *probs[0].shape)
 
 
+@cell("attention_slice", family="llama", backend="vllm_hook")
+def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
+    """The Q/K probe at one layer and the analyzer's rebuilt probabilities (the attention-pattern
+    cell's read), then head `head`'s last-query row over the last `window` keys, `[B, window]`:
+    the analyzer returns every head over every key, so the slice is taken on the client.
+    `export=False` is the plain request's token."""
+    if not export:
+        return _plain_tokens(model, units)
+    at = layer % model.n_layers
+    return torch.stack([window_slice(w[f"model.layers.{at}.self_attn.attn"]["attention"][head],
+                                     window) for w in _qk_attention(model, units, [at])])
+
+
+@cell("conditional_gen_monitor", family="llama", backend="vllm_hook")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", early_lens=False):
+    if MIA:
+        raise Unsupported(f"{MIA_STEER}; a steer conditioned on a probe of the same forward needs "
+                          "both in one engine")
+    raise Unsupported(f"{ONE_ENGINE}; and steer_hook_act adds its vector on every forward it is "
+                      "configured for, with no condition on the request's activations")
+
+
+def _probe_on_gpu(model, d, operator, width, decay, heads, values):
+    """The seeded probe module (`probe_readout.probe_module`) as an fp32 copy on the GPU, made once
+    per loaded model; the shared module itself stays where it is."""
+    import copy
+
+    from isb.methodologies.probe_readout import probe_module
+
+    key = ("probe", d, operator, width, decay, heads, values)
+    if key not in model.weights:
+        module, _ = probe_module(d, operator, width=width, decay=decay, heads=heads, values=values)
+        model.weights[key] = copy.deepcopy(module).to("cuda", torch.float32)
+    return model.weights[key]
+
+
+@cell("probe_readout", family="llama", backend="vllm_hook")
+def probe_readout(be, model, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64):
+    """The plugin returns hidden states and no operator on them, so the operator is user code on
+    the captured rows, run on the client GPU in fp32 as the lens readouts are (`_project`): the
+    `last_token` capture through the row-independent probe for "linear" and "sae", `[B, width]`;
+    the `all_tokens` capture of every prompt through one batched call of the span probe, which
+    folds each prompt's own rows (`sizes`), for "ema" and "attention_pool", `[B, width]`. "none"
+    returns the last-token rows as captured, `[B, d]`."""
+    from isb.methodologies.probe_readout import OPERATORS
+
+    if operator not in OPERATORS:
+        raise ValueError(f"unknown probe operator {operator!r} (expected one of {OPERATORS})")
+    at = layer % model.n_layers
+    if operator in ("ema", "attention_pool"):
+        spans = _token_rows(model, units, [at])[0]
+        probe = _probe_on_gpu(model, spans[0].shape[-1], operator, width, decay, heads, values)
+        rows = torch.cat(spans).to("cuda", torch.float32)
+        with torch.no_grad():
+            return probe(rows, sizes=[span.shape[0] for span in spans]).cpu()
+    rows = _last_rows(model, units, [at])[0]                                    # [B, d]
+    if operator == "none":
+        return rows
+    probe = _probe_on_gpu(model, rows.shape[-1], operator, width, decay, heads, values)
+    with torch.no_grad():
+        return probe(rows.to("cuda", torch.float32)).cpu()
+
+
+def _no_such_worker(be, model, m, units, **params):
+    raise Unsupported("the built-in workers hook decoder layers (hidden states, the steer) and "
+                      "attention modules (the Q/K probe: `model.layers.<i>.self_attn.attn`); none "
+                      "captures a recurrent layer's state or a routed-expert block's router or "
+                      "experts (IBM/vLLM-Hook 0e34fdd `vllm_hook_plugins/`, MIA d748ccf `mia/`: no "
+                      "worker names a Mamba, Gated DeltaNet or MoE module)")
+
+
+for _methodology in ("recurrent_state_slice", "moe_expert_slice"):
+    cell(_methodology, family="*", backend="vllm_hook")(_no_such_worker)
+
+
 # On the AsyncLLM backend (backend.py, VLLMHookAsyncBackend) the same cells read through
-# `AsyncHook.capture`.
+# `AsyncHook.capture`, which takes the hs mode per request: `last_token` for the lens and the
+# row-independent probe operators, `all_tokens` for the probe's span operator.
 for _workload, _fn in (("logit_lens", logit_lens), ("steering", steering),
-                       ("gen_steering", gen_steering), ("gen_capture", gen_capture)):
+                       ("gen_steering", gen_steering), ("gen_capture", gen_capture),
+                       ("conditional_gen_monitor", conditional_gen_monitor),
+                       ("probe_readout", probe_readout)):
     cell(_workload, family="llama", backend="vllm_hook_async")(_fn)

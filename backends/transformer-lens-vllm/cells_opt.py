@@ -8,7 +8,8 @@ fp32 for any call that returns them (driver.py, `_reconstruct_logits`), with no 
 last-position or GPU option. Here a call that needs logits runs with `return_logits=False`,
 captures the final block's output, and applies the final RMSNorm and the unembedding to the last
 row on the GPU with fp32 weights fetched once through the driver's `get_param`. The logit lens and
-the Jacobian lens project their rows on the GPU the same way. A timed call that returns a token
+the Jacobian lens project their rows on the GPU the same way, and the probe readout runs its
+operator there. A timed call that returns a token
 (steering, ablation, activation patching, the activation-harvest baseline) reads the token vLLM
 generated off the driver's forward result (`_next_tokens`) and rebuilds no logits. Outputs carry the
 unit axis at dim -2.
@@ -149,3 +150,64 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
     intervene = None if target == "none" else {site: {"op": "suppress"}}
     read = _final_logits if check else _next_tokens
     return read(be, model, units, intervene)
+
+
+# The same declarations as cells.py; the attention slice's baseline reads the generated token and
+# the probe operators run on the GPU.
+from .cells import (  # noqa: E402
+    _forward, _no_overlay, attention_slice as _attention_slice, conditional_gen_monitor)
+
+cell("conditional_gen_monitor", family="llama", backend="transformer_lens_opt")(
+    conditional_gen_monitor)
+for _methodology in ("recurrent_state_slice", "moe_expert_slice"):
+    cell(_methodology, family="*", backend="transformer_lens_opt")(_no_overlay)
+
+
+@cell("attention_slice", family="llama", backend="transformer_lens_opt")
+def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
+    """cells.py's slice (no pattern is captured); `export=False` returns the token vLLM generated
+    (`_next_tokens`), `[B, 1]`."""
+    if not export:
+        return _next_tokens(be, model, units)
+    return _attention_slice(be, model, units, layer=layer, head=head, window=window, export=export)
+
+
+def _probe_on_gpu(model, d, operator, width, decay, heads, values):
+    """The seeded probe module (`probe_readout.probe_module`) as an fp32 copy on the GPU, made once
+    per loaded model; the shared module itself stays where it is."""
+    import copy
+
+    from isb.methodologies.probe_readout import probe_module
+
+    key = ("probe", d, operator, width, decay, heads, values)
+    if key not in model.weights:
+        module, _ = probe_module(d, operator, width=width, decay=decay, heads=heads, values=values)
+        model.weights[key] = copy.deepcopy(module).to(model.device, torch.float32)
+    return model.weights[key]
+
+
+@cell("probe_readout", family="llama", backend="transformer_lens_opt")
+def probe_readout(be, model, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64):
+    """cells.py's capture with the operator on the GPU in fp32, as this module's readouts run: the
+    last row of `blocks.{layer}.hook_out` through the row-independent probe for "linear" and
+    "sae", every prompt token's row through one batched call of the span probe, which folds each
+    prompt's own rows (`sizes`), for "ema" and "attention_pool"; `[B, width]`. "none" returns the
+    last rows as captured, `[B, d]`."""
+    from isb.methodologies.probe_readout import OPERATORS
+
+    if operator not in OPERATORS:
+        raise ValueError(f"unknown probe operator {operator!r} (expected one of {OPERATORS})")
+    name = f"blocks.{layer % model.n_layers}.hook_out"
+    if operator in ("ema", "attention_pool"):
+        spans = [cache[name] for _, cache in _forward(be, model, units, [name], logits=False)]
+        probe = _probe_on_gpu(model, spans[0].shape[-1], operator, width, decay, heads, values)
+        rows = torch.cat(spans).to(model.device, torch.float32)
+        with torch.no_grad():
+            return probe(rows, sizes=[span.shape[0] for span in spans]).cpu()
+    rows = _last_rows(be, model, units, [name])[0]                             # [B, d]
+    if operator == "none":
+        return rows
+    probe = _probe_on_gpu(model, rows.shape[-1], operator, width, decay, heads, values)
+    with torch.no_grad():
+        return probe(rows.to(model.device, torch.float32)).cpu()

@@ -12,6 +12,9 @@ images:
   0-8-2: {NNSIGHT_REF: b0f3b648722455ef406334b0849f79639c352ece}
   0-8-2-tf5-19: {NNSIGHT_REF: b0f3b648722455ef406334b0849f79639c352ece, TRANSFORMERS_VERSION: 5.19.0,
                  CLICK_VERSION: 8.4.2, REMOVE_PACKAGES: spin}
+  somna: {NNSIGHT_REPO: https://github.com/khaiwang/nnsight.git,
+          NNSIGHT_REF: df8ed001dd91671af52926ce635767678c98c5e5,
+          TRANSFORMERS_VERSION: 5.19.0, CLICK_VERSION: 8.4.2, REMOVE_PACKAGES: spin}
 configs:
   default: {image: default, options: {}}
   fp32: {image: default, options: {dtype: float32}}
@@ -34,3 +37,12 @@ configs:
   0-8-2/gpu4: {image: 0-8-2, options: {<<: *sdpa, device_map: auto}, gpus: 4}
   0-8-2/tp2: {image: 0-8-2-tf5-19, options: {<<: *sdpa, tp_size: 2}, gpus: 2, ranks: 2}
   0-8-2/tp4: {image: 0-8-2-tf5-19, options: {<<: *sdpa, tp_size: 4}, gpus: 4, ranks: 4}
+  somna: {image: somna, options: *sdpa}
+  somna/eager: {image: somna, options: {<<: *sdpa, attn_implementation: eager}}
+  somna/fp32: {image: somna, options: {dtype: float32, attn_implementation: sdpa}}
+  somna/gpu2: {image: somna, options: {<<: *sdpa, device_map: auto}, gpus: 2}
+  somna/gpu4: {image: somna, options: {<<: *sdpa, device_map: auto}, gpus: 4}
+  somna/gpu8: {image: somna, options: {<<: *sdpa, device_map: auto}, gpus: 8}
+  somna/tp2: {image: somna, options: {<<: *sdpa, tp_size: 2}, gpus: 2, ranks: 2}
+  somna/tp4: {image: somna, options: {<<: *sdpa, tp_size: 4}, gpus: 4, ranks: 4}
+  somna/tp8: {image: somna, options: {<<: *sdpa, tp_size: 8}, gpus: 8, ranks: 8}

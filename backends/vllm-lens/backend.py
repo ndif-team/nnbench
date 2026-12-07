@@ -27,6 +27,7 @@ class LensModel:
     directions: dict = field(default_factory=dict)   # token id -> unit unembedding row, fetched once
     transports: dict = field(default_factory=dict)   # J-lens transport spec -> maps, built once
     steers: dict = field(default_factory=dict)       # steering row -> the extra_args that steer it
+    persistent: object = None    # key of the persistent hook an opt cell left registered, or None
 
 
 def _with_hooks(model):
@@ -85,6 +86,13 @@ class VLLMLensBackend(Backend):
 
 class VLLMLensOptBackend(VLLMLensBackend):
     name = "vllm_lens_opt"
+
+    def between_calls(self, model) -> None:
+        """Clear the persistent hook an opt cell's timed call registered (`LLM.clear_hooks`), so
+        every later call, plain requests included, runs without it; nothing when none is."""
+        if model.persistent is not None:
+            model.llm.clear_hooks()
+            model.persistent = None
 
 
 class SerialTokenizer:

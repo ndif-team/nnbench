@@ -1,5 +1,6 @@
 ARG PYTORCH_IMAGE=pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime
 FROM ${PYTORCH_IMAGE}
+ARG NNSIGHT_REPO=https://github.com/ndif-team/nnsight.git
 ARG NNSIGHT_REF=260c555bf2e3bd3395eed4df0435f35e253b2d3d
 ARG TORCH_VERSION=2.11.0
 ARG TRANSFORMERS_VERSION=5.12.1
@@ -13,7 +14,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir \
       "torch==${TORCH_VERSION}" \
       "click==${CLICK_VERSION}" \
       "accelerate==${ACCELERATE_VERSION}" \
-      "nnsight @ git+https://github.com/ndif-team/nnsight.git@${NNSIGHT_REF}" \
+      "nnsight @ git+${NNSIGHT_REPO}@${NNSIGHT_REF}" \
       "transformers==${TRANSFORMERS_VERSION}" \
     && mkdir -p /models /outputs \
     && chmod 0777 /models /outputs

@@ -9,7 +9,10 @@ by recomputing the layer's MLP from the stream without it). A call's units go ou
 `generate` over all their prompts, each request hooked on its own token slice with its own
 `ctx.saved`, and come back in prompt order; outputs carry the unit axis at dim -2. Readouts are
 computed and kept on tensor-parallel rank 0 only (`_rank0`), and timed and check calls split
-(`check`), as in cells.py. Every cell but the logit lens, the J-lens and ablation is cells.py's.
+(`check`), as in cells.py. On the sync engine the probe readout and the monitor's timed calls run
+cells.py's hook as one persistent hook (`LLM.register_hooks`), which the backend clears before
+every call is prepared (`between_calls`), so no other call runs it. Every cell but the logit lens,
+the J-lens, ablation, the probe readout and the monitor is cells.py's.
 
 Registered for family "llama" (vLLM module paths `model.norm`, `lm_head`; vLLM-Lens 1.2.1 finds
 decoder layers only under `model.layers`-style trees, `_get_layers`, and 1.3.0 from the attention
@@ -228,8 +231,87 @@ def ablation(be, model, units, *, layer=6, target="mlp", check=False):
 
 
 from .cells import (  # noqa: E402
-    _generated_tokens, _in_order, activation_harvest, activation_patching, attention_pattern,
-    gen_capture, gen_patching, gen_steering, residual_readout, steering)
+    _generated_tokens, _in_order, _probe_fn, _probe_weights, _stream_and_qk_only,
+    activation_harvest, activation_patching, attention_pattern, attention_slice,
+    conditional_gen_monitor as _monitor, gen_capture, gen_patching, gen_steering, monitor_hook,
+    probe_readout as _probe_readout, residual_readout, steering)
+
+
+def _persists(model):
+    """Whether the engine takes persistent hooks: the plugin adds `register_hooks` to `vllm.LLM`
+    only, so the AsyncLLM engine keeps per-request hooks."""
+    return callable(getattr(model.llm, "register_hooks", None))
+
+
+def _persistent(be, model, units, key, make_fn, layers, *, new_tokens=1, results=True):
+    """One plain `generate` over `units` running the persistent Hook `make_fn()` on `layers`
+    (`LLM.register_hooks`, the plugin's form for a hook every request runs), registered unless
+    `key`'s already is and kept until the next call is prepared (`between_calls` clears it; the
+    calls of one load pass share it). The plain requests carry no hook payload, so the plugin's
+    two per-request result RPCs are skipped. Returns the request outputs and, with `results`, each request's `ctx.saved` in prompt order (`LLM.collect_hook_results`,
+    keyed by the engine's request id, which extends the output's `request_id`); the accumulated
+    contexts are dropped after every call (`clear_persistent_hook_results`)."""
+    from vllm import SamplingParams
+    from vllm_lens import Hook
+
+    if model.persistent != key:
+        be.between_calls(model)
+        model.llm.register_hooks([Hook(fn=make_fn(), layer_indices=sorted(set(layers)))])
+        model.persistent = key
+    outs = model.llm.generate(list(units), SamplingParams(max_tokens=new_tokens,
+                                                          min_tokens=new_tokens, **_GREEDY),
+                              use_tqdm=False)
+    saved = None
+    if results:
+        by_request = model.llm.collect_hook_results()
+        saved = []
+        for out in outs:
+            found = [v for k, v in by_request.items() if k.startswith(f"{out.request_id}-")]
+            if len(found) != 1:
+                raise RuntimeError(f"{len(found)} persistent hook contexts for request "
+                                   f"{out.request_id}")
+            saved.append(found[0]["0"])
+    model.llm.collective_rpc("clear_persistent_hook_results")
+    return outs, saved
+
+
+@cell("probe_readout", family="llama", backend="vllm_lens_opt")
+def probe_readout(be, model, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64):
+    """cells.py's probe Hook as a persistent hook on the sync engine (`_persistent`): its weights,
+    in the engine's dtype, cross to the worker once per call, and the results return in one RPC;
+    the AsyncLLM engine sends it per request as cells.py does."""
+    if not _persists(model):
+        return _probe_readout(be, model, units, layer=layer, operator=operator, width=width,
+                              decay=decay, heads=heads, values=values)
+    at = layer % model.n_layers
+
+    def make():
+        return _probe_fn(operator, _probe_weights(model, operator, width), decay, width=width,
+                         heads=heads, values=values)
+
+    _, saved = _persistent(be, model, units,
+                           ("probe_readout", at, operator, width, decay, heads, values), make, [at])
+    return torch.cat([s["probe"] for s in saved])                    # [B, width] or [B, d]
+
+
+@cell("conditional_gen_monitor", family="llama", backend="vllm_lens_opt")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", early_lens=False, check=False):
+    """A timed monitored call on the sync engine runs cells.py's monitor Hook as a persistent
+    hook under plain requests (`_persistent`) and returns the generated tokens, `[new_tokens, B, 1]`. Check calls,
+    the unmonitored baseline and the AsyncLLM engine are cells.py's."""
+    params = dict(probe_layer=probe_layer, layer=layer, target=target, alpha=alpha,
+                  trigger_rate=trigger_rate, calibrate_on=calibrate_on, early_lens=early_lens,
+                  new_tokens=new_tokens)
+    if check or not monitor or not _persists(model):
+        return _monitor(be, model, units, monitor=monitor, check=check, **params)
+    key = ("conditional_gen_monitor", *params.values())
+    outs, _ = _persistent(be, model, units, key, lambda: monitor_hook(be, model, **params),
+                          [probe_layer, layer], new_tokens=new_tokens, results=False)
+    return torch.tensor([list(out.outputs[0].token_ids) for out in outs]).t().unsqueeze(-1)
+
 
 # Steering is cells.py's: SteeringVectors where they express the strength, a Hook for the mean
 # norm (`_steer_args`).
@@ -242,3 +324,6 @@ cell("attention_pattern", family="llama", backend="vllm_lens_opt")(attention_pat
 cell("residual_readout", family="llama", backend="vllm_lens_opt")(residual_readout)
 cell("activation_harvest", family="llama", backend="vllm_lens_opt")(activation_harvest)
 cell("gen_capture", family="llama", backend="vllm_lens_opt")(gen_capture)
+cell("attention_slice", family="llama", backend="vllm_lens_opt")(attention_slice)
+for _methodology in ("recurrent_state_slice", "moe_expert_slice"):
+    cell(_methodology, family="*", backend="vllm_lens_opt")(_stream_and_qk_only)

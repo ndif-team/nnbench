@@ -24,10 +24,23 @@ class VLLMAsyncBackend(VLLMBackend):
                  gpu_memory_utilization: float = 0.2,
                  max_model_len: int | None = None,
                  tokenizer: str | None = None,
-                 enable_prefix_caching: bool | None = None):
+                 enable_prefix_caching: bool | None = None,
+                 pipeline_parallel_size: int = 1,
+                 enable_expert_parallel: bool = False,
+                 taps: tuple[str, ...] | list[str] = (),
+                 coalesce: bool | None = None,
+                 export_store: bool = False,
+                 export_dir: str | None = None,
+                 materialize_exports: bool = False,
+                 compilation_config: dict | None = None):
         super().__init__(dtype=dtype, trust_remote_code=trust_remote_code,
                          max_model_len=max_model_len, tokenizer=tokenizer,
-                         enable_prefix_caching=enable_prefix_caching)
+                         enable_prefix_caching=enable_prefix_caching,
+                         pipeline_parallel_size=pipeline_parallel_size,
+                         enable_expert_parallel=enable_expert_parallel,
+                         taps=taps, coalesce=coalesce, export_store=export_store,
+                         export_dir=export_dir, materialize_exports=materialize_exports,
+                         compilation_config=compilation_config)
         self.tensor_parallel_size = tensor_parallel_size
         self.gpu_memory_utilization = gpu_memory_utilization
         self._loop = None
@@ -321,6 +334,7 @@ class VLLMAsyncBackend(VLLMBackend):
 
         with contextlib.suppress(Exception):
             model.vllm_entrypoint.shutdown()
+        self._cleanup_export_dir()
         if self._loop is not None and not self._loop.is_closed():
             # let the engine handlers' finally blocks run before the loop closes
             async def drain():

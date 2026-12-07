@@ -34,6 +34,8 @@ import torch
 import torch.nn.functional as F
 
 from isb.methodologies.jacobian_lens import load_fitted, orthogonal
+from isb.methodologies.kernel_slice_inspect import window_slice
+from isb.methodologies.probe_readout import host_operator
 from isb.methodologies.registry import Unsupported, cell
 from isb.methodologies.steering import resolve_token
 from isb.data import locate
@@ -473,3 +475,91 @@ def gen_capture(be, model, units, *, layer, new_tokens, export=True):
             raise RuntimeError(f"collected {len(steps)} per-step rows, expected {new_tokens}")
         rows.append(steps)
     return torch.stack(rows, dim=1)                                           # [new_tokens, B, d_model]
+
+
+@cell("conditional_gen_monitor", family="llama", backend="interp_engine")
+def conditional_gen_monitor(be, model, units, *, probe_layer, layer, new_tokens, target=" Rome",
+                            alpha=6.0, monitor=True, trigger_rate=0.5,
+                            calibrate_on="counterfact:32", early_lens=False):
+    raise Unsupported("a steer is a declarative spec fixed when its request is issued (AddSpec, "
+                      "NormScaledAddSpec, OrthogonalDecompSpec, ProjectionCapSpec; steer_specs.py "
+                      "at 1.14.3, vllm_capture/steering.py at 1.12.0) and no spec takes a "
+                      "condition on the request's own activations, so a write decided by a probe "
+                      "read in the same forward has no form; deciding on the client would need one "
+                      "request per decode step, each re-steering every earlier position")
+
+
+@cell("attention_slice", family="llama", backend="interp_engine")
+def attention_slice(be, model, units, *, layer, head=0, window=4, export=True):
+    """`capture_attention` at one layer (the attention-pattern cell's read: the worker records the
+    kernel's post-RoPE q/k and the client rebuilds every head's probabilities), then head `head`'s
+    last-query row over the last `window` keys, `[B, window]`: the API returns whole patterns, so
+    the slice is taken on the client. `export=False` returns the engine's token."""
+    ids = _ids(model, units)
+    if not export:
+        return _next_tokens(model, ids)
+    if be.backend == "vllm-static":
+        raise Unsupported("vllm-static serves capture_attention only from Address('attn', layer) "
+                          "taps declared at load; static_points='auto' declares resid_post alone, "
+                          "and with graphs replayed the hooked path refuses (vllm_backend.py, "
+                          "_use_static_attn, _require_hooks)")
+    at = layer % model.n_layers
+    results = _gather(model, [model.engine.model.capture_attention(row, [at]) for row in ids])
+    return torch.stack([window_slice(r[at]["probs"][head, -1], window) for r in results])
+
+
+@cell("probe_readout", family="llama", backend="interp_engine")
+def probe_readout(be, model, units, *, layer, operator="linear", width=2, decay=0.9,
+                  heads=8, values=64):
+    """interp-engine captures `resid_post` and has no operator on it, so the operator is user code
+    on the returned rows (isb/methodologies/probe_readout.py, `host_operator`): the last-token
+    capture for the row-independent operators, one `capture` request per prompt returning its
+    every token for the span operators."""
+    ids = _ids(model, units)
+    at = layer % model.n_layers
+
+    def last_rows():
+        return _rows(model, ids, [at])[0]
+
+    def spans():
+        return [acts[0] for acts in _capture(model, ids, [at])]         # [tokens, d] per prompt
+
+    return host_operator(operator, width, decay, last_rows=last_rows, spans=spans,
+                         heads=heads, values=values)
+
+
+@cell("recurrent_state_slice", family="*", backend="interp_engine")
+def recurrent_state_slice(be, model, m, units, **params):
+    raise Unsupported("interp-engine's points (points.py) are module boundaries of the decoder "
+                      "layers (`resid_post`, `attn_out`, `mlp_act`, `router_logits`, ...); none "
+                      "reads a chunked Gated DeltaNet or Mamba-2 recurrent state")
+
+
+@cell("moe_expert_slice", family="*", backend="interp_engine")
+def moe_expert_slice(be, model, m, units, *, layer, site="router_logits", experts=(0,), slot=0):
+    """`router_logits` of the first routed-expert layer at or after `layer` (the model's
+    `moe_layers`, `interp_engine.facts.resolve_facts`), the routing gate's output, `[tokens,
+    n_experts]` per request (points.py), captured by one `capture` request per prompt; the last
+    token's logits of `experts`, `[B, |experts|]`."""
+    if site in ("expert_output", "expert_activation"):
+        raise Unsupported("interp-engine reads `router_logits` off the routing gate, but the top-k "
+                          "selection and every expert's computation happen inside the FusedMoE "
+                          "kernel (points.py: `expert_weights` and `expert_indices` are marked "
+                          "unreachable), so no point holds one expert's output or activation")
+    if site != "router_logits":
+        raise ValueError(f"unknown expert site {site!r}")
+    if be.backend == "vllm-static":
+        raise Unsupported("vllm-static serves only the read points declared at load; "
+                          "static_points='auto' declares resid_post alone, and with graphs "
+                          "replayed the hooked path refuses (load.py; vllm_backend.py, "
+                          "_require_hooks)")
+    from interp_engine import to_address
+    from interp_engine.facts import resolve_facts
+
+    routed = [i for i in resolve_facts(model.config).moe_layers if i >= layer % model.n_layers]
+    if not routed:
+        raise ValueError(f"no routed-expert layer at or after layer {layer}")
+    point = f"router_logits.{routed[0]}"
+    engine = model.engine.model
+    acts = _gather(model, [engine.capture(row, [point]) for row in _ids(model, units)])
+    return torch.stack([a[to_address(point)][-1, list(experts)] for a in acts])

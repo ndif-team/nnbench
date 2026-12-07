@@ -156,8 +156,41 @@ def _export(params, *, template, family):
                    extensions=tuple(set(template.extensions) - {"activation_export"}))
 
 
+@case_description("conditional_gen_monitor", template=PROTOCOLS["conditional_gen_monitor"])
+def _conditional_gen_monitor(params, *, template, family):
+    if "monitor" not in params:
+        return None
+    if not params["monitor"]:
+        plain = _without_write(template, components=("lm_head",))
+        return replace(plain, extensions=tuple(set(plain.extensions) - {"conditional_write"}))
+    return template
+
+
+@case_description("attention_slice", template=PROTOCOLS["attention_slice"])
+def _attention_slice(params, *, template, family):
+    if "export" not in params:
+        return None
+    if params["export"]:
+        return replace(template, components=("attention_probs",),
+                       capabilities=tuple(set(template.capabilities) - {"full_logits"}))
+    return replace(template, components=("lm_head",),
+                   extensions=tuple(set(template.extensions) - {"slice_read"}))
+
+
+@case_description("moe_expert_slice", template=PROTOCOLS["moe_expert_slice"])
+def _moe_expert_slice(params, *, template, family):
+    component = {
+        "router_logits": "router_logits",
+        "expert_output": "expert_output",
+        "expert_activation": "expert_output",
+    }.get(params.get("site"))
+    return None if component is None else replace(template, components=(component,))
+
+
 @case_description("logit_lens", template=PROTOCOLS["logit_lens"])
 @case_description("attention_pattern", template=PROTOCOLS["attention_pattern"])
 @case_description("residual_readout", template=PROTOCOLS["residual_readout"])
+@case_description("recurrent_state_slice", template=PROTOCOLS["recurrent_state_slice"])
+@case_description("probe_readout", template=PROTOCOLS["probe_readout"])
 def _constant(params, *, template, family):
     return template

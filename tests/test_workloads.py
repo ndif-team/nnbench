@@ -68,7 +68,12 @@ def test_every_suite_instantiates_and_smoke_stays_small():
     for name in SUITES:
         assert suite_cases(name), name
     assert {s.repo for s in suite_cases("smoke")} == {MODELS["gpt2"].repo, MODELS["smollm2-135m"].repo}
-    assert {s.name for s in suite_cases("smoke")} >= {f"{w}/gpt2" for w in WORKLOADS}
+    # every workload gpt2 can express; the recurrent-state and routed-expert slices need components
+    # it lacks
+    on_gpt2 = {f"{name}/gpt2" for name, w in WORKLOADS.items()
+               if not all({"recurrent", "moe"} & set(row.requires) for row in w.rows)}
+    assert {s.name for s in suite_cases("smoke")} >= on_gpt2
+    assert len(on_gpt2) == len(WORKLOADS) - 2
 
 
 def test_case_names_resolve_and_historical_names_do_not():

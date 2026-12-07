@@ -9,6 +9,7 @@ that distinction without a model.
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -76,3 +77,42 @@ def _run_all():
 
 if __name__ == "__main__":
     _run_all()
+
+
+def test_pipeline_parallel_lens_unembeds_with_the_heads_whole_weight():
+    # under pipeline parallelism the logits processor is another stage's module; nnsight documents
+    # `normed @ lm_head.param("weight").T`, the head being on every stage from load
+    import isb.methodologies  # noqa: F401  (registers the cells)
+    from types import SimpleNamespace
+
+    from isb.methodologies.registry import CELLS
+    from isb.profiles import ModelProfile
+
+    profile = ModelProfile("pp", "trunk.decoder_blocks", "trunk.final_norm",
+                           head_path="output_projection", logits_processor_path="sampler_logits",
+                           residual_denotation={"hf": "plain", "vllm": "fused"})
+    weight = torch.randn(7, 3, generator=torch.Generator().manual_seed(0))
+    hidden = torch.randn(2, 3, generator=torch.Generator().manual_seed(1))
+
+    def remote(*args):
+        raise RuntimeError("RemoteModuleError: held on the last stage")
+
+    block = SimpleNamespace(output=(hidden, torch.zeros(2, 3)))
+    model = SimpleNamespace(
+        trunk=SimpleNamespace(decoder_blocks=[block, block], final_norm=lambda x: x),
+        output_projection=SimpleNamespace(param=lambda name: {"weight": weight}[name]),
+        sampler_logits=remote)
+
+    def run(model, prompts, build, keep_dtype=False):
+        return build([0])
+
+    fn = CELLS[("logit_lens", "*", "vllm_async")]
+    for size, expect_remote in ((2, False), (1, True)):
+        be = SimpleNamespace(name="vllm_async", pipeline_parallel_size=size, run=run,
+                             last=lambda t: t[-1:, :])
+        if expect_remote:
+            with pytest.raises(RuntimeError, match="RemoteModuleError"):
+                fn(be, model, profile, ["p"], layers=[1], check=True)
+            continue
+        out = fn(be, model, profile, ["p"], layers=[1], check=True)
+        assert torch.allclose(out[0], hidden[-1:] @ weight.T)

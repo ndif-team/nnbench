@@ -89,13 +89,20 @@ FAMILIES = {
     "qwen3_5": Family("qwen3_5", "model.layers", "model.norm",
                       residual_denotation=_FUSED_ON_VLLM, attn_name=None,
                       vllm_prefix="language_model"),
+    # DeepSeek-V2 / DeepSeek-V3 (MLA + routed/shared MoE): model.layers / model.norm / lm_head,
+    # with multi-head latent attention (`self_attn.mla_attn.mla_attn` on vLLM) and `mlp.experts`.
+    "deepseek": Family("deepseek", "model.layers", "model.norm",
+                       residual_denotation=_FUSED_ON_VLLM, attn_name="self_attn"),
 }
 
 
 @dataclass(frozen=True)
 class Model:
     """One checkpoint. `n_layers` resolves workload depths and is checked against the loaded model.
-    `assets` are fitted artifacts bound to this checkpoint, referenced from rows by `Asset`."""
+    `assets` are fitted artifacts bound to this checkpoint, referenced from rows by `Asset`.
+    `components` are the block components this checkpoint has beyond its family's (`Row.requires`):
+    `recurrent` (layers that carry a recurrent state: Gated DeltaNet, Mamba-2) and `moe` (routed
+    experts), which differ between checkpoints of one family (Nemotron 4B is dense, 30B-A3B MoE)."""
     key: str
     repo: str
     family: str
@@ -103,6 +110,7 @@ class Model:
     hf_kwargs: dict = field(default_factory=dict)
     vllm_kwargs: dict = field(default_factory=dict)
     assets: dict = field(default_factory=dict)
+    components: tuple = ()
 
     def __post_init__(self):
         if self.family not in FAMILIES:
@@ -148,9 +156,23 @@ MODELS = {m.key: m for m in (
     # explicit automodels; see HFBackend).
     Model("qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3_5", 32,
           hf_kwargs={"force_text_causal": True}, vllm_kwargs={"max_model_len": 1024},
-          assets={"jlens": _QWEN35_JLENS}),
+          assets={"jlens": _QWEN35_JLENS}, components=("recurrent",)),
+    Model("qwen3.5-35b-a3b", "Qwen/Qwen3.5-35B-A3B", "qwen3_5", 40,
+          hf_kwargs={"force_text_causal": True}, vllm_kwargs={"max_model_len": 2048},
+          components=("recurrent", "moe")),
     Model("nemotron3-nano-4b", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16", "nemotron", 42,
-          vllm_kwargs=_NEMOTRON_VLLM),
+          vllm_kwargs=_NEMOTRON_VLLM, components=("recurrent",)),
     Model("nemotron3-nano-30b", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "nemotron", 52,
-          vllm_kwargs=_NEMOTRON_VLLM),
+          vllm_kwargs=_NEMOTRON_VLLM, components=("recurrent", "moe")),
+    # Controlled Llama-3.1 dense scaling ladder (8B -> 70B -> 405B-FP8) and DeepSeek MLA+MoE.
+    Model("llama3.1-8b", "meta-llama/Llama-3.1-8B-Instruct", "llama", 32),
+    Model("llama3.1-70b", "meta-llama/Llama-3.1-70B-Instruct", "llama", 80),
+    Model("llama3.1-405b-fp8", "nvidia/Llama-3.1-405B-Instruct-FP8", "llama", 126,
+          vllm_kwargs={"max_model_len": 4096}),
+    Model("deepseek-v2-lite", "deepseek-ai/DeepSeek-V2-Lite", "deepseek", 27,
+          vllm_kwargs={"trust_remote_code": True, "max_model_len": 2048},
+          components=("moe",)),
+    Model("deepseek-v3", "deepseek-ai/DeepSeek-V3", "deepseek", 61,
+          vllm_kwargs={"trust_remote_code": True, "max_model_len": 2048},
+          components=("moe",)),
 )}

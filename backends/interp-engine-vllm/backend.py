@@ -52,8 +52,8 @@ class InterpEngineBackend(Backend):
         engine = sync_model(load_model(repo, backend=self.backend, **self.engine_options))
         engine.warmup()
         config = AutoConfig.from_pretrained(repo)
-        model = EngineModel(engine, AutoTokenizer.from_pretrained(repo), config,
-                            config.num_hidden_layers)
+        # the engine's own layer count: a composite config (Qwen3.5's) keeps it on its text config
+        model = EngineModel(engine, AutoTokenizer.from_pretrained(repo), config, engine.n_layers)
         # The engine wraps its runner's input preparation on the first capture, steer or attention
         # registration and keeps the wrapper (vllm_capture/_demux.py, `_ensure_patched`); one
         # untimed captured request puts every timed call, a plain one included, on the engine in

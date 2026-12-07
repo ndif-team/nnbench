@@ -220,7 +220,8 @@ PROTOCOLS: dict[str, InterventionSpec] = {
     "activation_harvest": _p(
         components=("block_output", "lm_head"), operations=("read",),
         capabilities=("full_logits",), extensions=("activation_export",),
-        semantic_params=("layer", "layers", "export"), realization_params=("residual",),
+        semantic_params=("layer", "layers", "export"),
+        realization_params=("residual", "transport"),
     ),
     # the residual stream after each listed layer at each prompt's last token, copied off the device
     "residual_readout": _p(
@@ -232,6 +233,47 @@ PROTOCOLS: dict[str, InterventionSpec] = {
         position_frames=("prompt", "generated"), capabilities=("full_logits", "generate"),
         extensions=("activation_export",),
         semantic_params=("layer", "export", "new_tokens"), realization_params=("bound", "residual"),
+    ),
+    # a probe read at `probe_layer` decides, per request and decode step, whether `layer` is steered;
+    # monitor=False (the baseline) is the plain decode
+    "conditional_gen_monitor": _p(
+        write_components=("block_output",),
+        components=("block_output", "lm_head"), operations=("read", "write"),
+        mechanisms=("add_scaled",), position_frames=("prompt", "generated"),
+        capabilities=("full_logits", "generate"),
+        extensions=("decode_step_write", "conditional_write"),
+        semantic_params=("probe_layer", "layer", "target", "alpha", "new_tokens", "monitor",
+                         "trigger_rate", "calibrate_on", "early_lens"),
+        realization_params=("bound", "residual"),
+    ),
+    # one head's last-query attention probabilities over the last `window` keys; export=False (the
+    # baseline) reads only the greedy token
+    "attention_slice": _p(
+        components=("attention_probs", "lm_head"), operations=("read",),
+        capabilities=("full_logits",), extensions=("slice_read",),
+        semantic_params=("layer", "head", "window", "export"),
+        realization_params=("source",),
+    ),
+    # a recurrent layer's state (Gated DeltaNet memory, Mamba-2 SSM state) at a chunk boundary, an
+    # interior-chunk token or a decode step
+    "recurrent_state_slice": _p(
+        components=("delta_state",), operations=("read",),
+        extensions=("recurrent_state", "slice_read"),
+        semantic_params=("layer", "position", "head"),
+    ),
+    # a routed-expert layer at the last token: the router's logits for the listed experts, or those
+    # experts' own activations / outputs
+    "moe_expert_slice": _p(
+        components=("router_logits", "expert_output"), operations=("read",),
+        extensions=("slice_read",), semantic_params=("layer", "site", "experts", "slot"),
+    ),
+    # an operator applied to the residual stream where it is read: a linear probe or SAE encoder on
+    # each request's last token, or an EMA / attention-pooling probe over the request's token span
+    "probe_readout": _p(
+        components=("block_output",), operations=("read",),
+        extensions=("activation_export", "operator_readout"),
+        semantic_params=("layer", "operator", "width", "decay", "heads", "values"),
+        realization_params=("residual",),
     ),
 }
 
