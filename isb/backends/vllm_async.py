@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 
-from ..perf.load import TokenClock
+from ..perf.load import clocked_stream
 from .base import prompts_of
 from .vllm_base import VLLMBackend
 
@@ -20,22 +20,7 @@ def clock_engine(model):
     (nnsight modeling/vllm: `AsyncVLLMBackend`, `VLLM._generate_async`), is wrapped on the engine
     object to time the outputs it yields, whose `token_ids` are cumulative. Returns `model`."""
     engine = model.vllm_entrypoint
-    generate = engine.generate
-
-    async def clocked(prompt, sampling_params, request_id, **kwargs):
-        clock = TokenClock() if (sampling_params.max_tokens or 0) > 1 else None
-        stream = generate(prompt, sampling_params, request_id, **kwargs)
-        try:
-            async for output in stream:
-                if clock is not None:
-                    clock.seen(len(output.outputs[0].token_ids))
-                yield output
-        finally:
-            await stream.aclose()       # a consumer that stops early still ends the engine's stream
-        if clock is not None:
-            clock.finish()
-
-    engine.generate = clocked
+    engine.generate = clocked_stream(engine.generate)
     return model
 
 _SAMPLING = {"temperature": 0.0, "top_p": 1, "max_tokens": 1}
@@ -50,10 +35,14 @@ class VLLMAsyncBackend(VLLMBackend):
                  gpu_memory_utilization: float = 0.2,
                  max_model_len: int | None = None,
                  tokenizer: str | None = None,
-                 enable_prefix_caching: bool | None = None):
+                 enable_prefix_caching: bool | None = None,
+                 pipeline_parallel_size: int = 1, export_dir: str | None = None,
+                 enable_expert_parallel: bool = False):
         super().__init__(dtype=dtype, trust_remote_code=trust_remote_code,
                          max_model_len=max_model_len, tokenizer=tokenizer,
-                         enable_prefix_caching=enable_prefix_caching)
+                         enable_prefix_caching=enable_prefix_caching,
+                         pipeline_parallel_size=pipeline_parallel_size, export_dir=export_dir,
+                         enable_expert_parallel=enable_expert_parallel)
         self.tensor_parallel_size = tensor_parallel_size
         self.gpu_memory_utilization = gpu_memory_utilization
         self._loop = None
@@ -143,6 +132,26 @@ class VLLMAsyncBackend(VLLMBackend):
             return self._extract(await self._finished(tracer), keep_dtype)
 
         return self._cat(self._gather([one(i, p) for i, p in enumerate(prompts)]))
+
+    def run_export(self, model, prompts, build):
+        """`run` for a `build` that exports (nnsight's export store) and returns the export
+        handles: one request per unit, then `aexport_flush`, so the call returns once every
+        exported byte is in its file. The units' handles, in prompt order."""
+        import nnsight
+
+        prompts = self.many(prompts, "run_export")
+
+        async def one(i, prompt):
+            with model.trace(prompt, **_SAMPLING) as tracer:
+                saved = nnsight.save(build([i]))  # noqa: F841  (the variable name is the saves key)
+            return self._saves(await self._finished(tracer), "run_export")["saved"]
+
+        handles = self._gather([one(i, p) for i, p in enumerate(prompts)])
+        self.export_flush(model)
+        return handles
+
+    def export_flush(self, model) -> None:
+        self._run_coro(model.aexport_flush())
 
     def patch(self, model, clean_prompts, corrupted_prompts, capture, patch, *, keep_dtype=False):
         pairs = list(zip(*self.paired(clean_prompts, corrupted_prompts, "patch")))
@@ -256,7 +265,7 @@ class VLLMAsyncBackend(VLLMBackend):
             return self._extract_step_rows(await self._finished(tracer), new_tokens, "generation",
                                            keep_dtype or tokens)
 
-        return torch.cat(self._gather([one(p) for p in prompts]), dim=1)
+        return torch.cat(self._gather([one(p) for p in prompts]), dim=-2)    # units along dim -2
 
     def generate_patch(self, model, source_prompts, base_prompts, capture, inject, build_step,
                        *, new_tokens, bounded=True, keep_dtype=False, tokens=False):
@@ -346,6 +355,7 @@ class VLLMAsyncBackend(VLLMBackend):
 
         import torch
 
+        self._remove_exports()
         with contextlib.suppress(Exception):
             model.vllm_entrypoint.shutdown()
         if self._loop is not None and not self._loop.is_closed():

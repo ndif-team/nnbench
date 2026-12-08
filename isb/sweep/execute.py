@@ -317,6 +317,9 @@ def _timed_check(methodology, regime, timed, checked, stops):
     """The last timed output (a load pattern's kept calls, stacked) against the check output of
     the same leading units: `{"passed", **metrics}` from the methodology's timed check, given
     `stops()`, the engine's stop tokens, when it takes them."""
+    from ..perf.core import materialize
+
+    timed = materialize(timed)
     if regime.kind in LOAD_KINDS:
         timed = _stack(timed)
     rows = min(t.shape[-2] if t.dim() >= 2 else t.shape[0] for t in (timed, checked))

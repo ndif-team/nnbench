@@ -9,11 +9,21 @@ from __future__ import annotations
 
 import contextlib
 
-from ..perf.load import record_engine_stats
+from ..perf.load import record_blocking_engine
 from .base import prompts_of
 from .vllm_base import VLLMBackend
 
 SAMPLING = {"temperature": 0.0, "top_p": 1, "max_tokens": 1}   # greedy, one step
+
+
+def blocking_stats(model):
+    """Report the token times of every generation nnsight's blocking `vllm.LLM` runs: its
+    `generate`, which a trace, an installed edit's request and a plain call all go through
+    (nnsight modeling/vllm: `VLLM._call`), is wrapped on the engine object. The engine is built
+    with `disable_log_stats=False`, since `vllm.LLM` otherwise turns the request stats off and its
+    outputs carry no metrics (vllm/entrypoints/llm.py). Returns `model`."""
+    record_blocking_engine(model.vllm_entrypoint)
+    return model
 
 
 class VLLMSyncBackend(VLLMBackend):
@@ -22,10 +32,14 @@ class VLLMSyncBackend(VLLMBackend):
     def __init__(self, dtype: str | None = None, trust_remote_code: bool = False,
                  max_model_len: int | None = None, tokenizer: str | None = None,
                  enable_prefix_caching: bool | None = None,
-                 gpu_memory_utilization: float = 0.2, tensor_parallel_size: int = 1):
+                 gpu_memory_utilization: float = 0.2, tensor_parallel_size: int = 1,
+                 pipeline_parallel_size: int = 1, export_dir: str | None = None,
+                 enable_expert_parallel: bool = False):
         super().__init__(dtype=dtype, trust_remote_code=trust_remote_code,
                          max_model_len=max_model_len, tokenizer=tokenizer,
-                         enable_prefix_caching=enable_prefix_caching)
+                         enable_prefix_caching=enable_prefix_caching,
+                         pipeline_parallel_size=pipeline_parallel_size, export_dir=export_dir,
+                         enable_expert_parallel=enable_expert_parallel)
         self.gpu_memory_utilization = gpu_memory_utilization
         self.tensor_parallel_size = tensor_parallel_size
 
@@ -35,8 +49,8 @@ class VLLMSyncBackend(VLLMBackend):
         kw = self._engine_kwargs()
         if self.tensor_parallel_size > 1:
             kw["tensor_parallel_size"] = self.tensor_parallel_size
-        return VLLM(repo, mode="sync", dispatch=True,
-                    gpu_memory_utilization=self.gpu_memory_utilization, **kw)
+        return blocking_stats(VLLM(repo, mode="sync", dispatch=True, disable_log_stats=False,
+                                   gpu_memory_utilization=self.gpu_memory_utilization, **kw))
 
     def _collect(self, rows, n, what, keep_dtype=False):
         """Per-invoke outputs -> one tensor with the units along dim -2 (fp32 unless `keep_dtype`)."""
@@ -57,6 +71,23 @@ class VLLMSyncBackend(VLLMBackend):
                     rows[i] = build([i])
         return self._collect(rows, len(prompts), "run", keep_dtype)
 
+    def run_export(self, model, prompts, build):
+        """`run` for a `build` that exports (nnsight's export store) and returns the export
+        handles: one trace, one invoke per unit, then `export_flush`, so the call returns once
+        every exported byte is in its file. The units' handles, in prompt order."""
+        prompts = self.many(prompts, "run_export")
+        with model.trace(**SAMPLING) as tracer:
+            rows = [None] * len(prompts)
+            rows = rows.save()
+            for i, p in enumerate(prompts):
+                with tracer.invoke(p):
+                    rows[i] = build([i])
+        self.export_flush(model)
+        return list(rows)
+
+    def export_flush(self, model) -> None:
+        model.export_flush()
+
     def patch(self, model, clean_prompts, corrupted_prompts, capture, patch, *, keep_dtype=False):
         clean_prompts, corrupted_prompts = self.paired(clean_prompts, corrupted_prompts, "patch")
         n = len(clean_prompts)
@@ -65,14 +96,18 @@ class VLLMSyncBackend(VLLMBackend):
             clean = clean.save()
             for i, p in enumerate(clean_prompts):
                 with tracer.invoke(p):
-                    clean[i] = capture()
-        clean_acts = [c.detach().cpu() for c in clean]
+                    # host memory: a saved device tensor reaches the client on its cuda:0
+                    clean[i] = capture().cpu()
+        clean_acts = [c.detach() for c in clean]
         with model.trace(**SAMPLING) as tracer:     # trace 2: inject each into its corrupted run
             rows = [None] * n
             rows = rows.save()
             for i, p in enumerate(corrupted_prompts):
+                # bound outside the invoke: an invoke ships the names its body reads, so reading
+                # `clean_acts[i]` inside would send every request the whole list
+                clean_act = clean_acts[i]
                 with tracer.invoke(p):
-                    rows[i] = patch(clean_acts[i])
+                    rows[i] = patch(clean_act)
         return self._collect(rows, n, "patch", keep_dtype)
 
     def train_patch(self, model, source_prompts, base_prompts, capture, step):
@@ -154,7 +189,8 @@ class VLLMSyncBackend(VLLMBackend):
         return torch.stack(scores)
 
     def _step_rows(self, per_unit, new_tokens, what, keep_dtype=False):
-        """One per-step list per unit -> `[new_tokens, B, ...]`, fp32 unless `keep_dtype`."""
+        """One per-step list per unit -> `[new_tokens, ..., B, d]` (units along dim -2), fp32
+        unless `keep_dtype`."""
         import torch
 
         filled = [steps for steps in per_unit if steps is not None]
@@ -167,8 +203,8 @@ class VLLMSyncBackend(VLLMBackend):
             if len(mats) != new_tokens:
                 raise RuntimeError(f"vllm_sync {what} collected {len(mats)} per-step rows, "
                                    f"expected {new_tokens}")
-            stacks.append(torch.stack(mats, dim=0))                 # [new_tokens, 1, ...]
-        return torch.cat(stacks, dim=1)
+            stacks.append(torch.stack(mats, dim=0))                 # [new_tokens, ..., 1, d]
+        return torch.cat(stacks, dim=-2)
 
     def generate(self, model, prompts, build_step, *, new_tokens, bounded=True, keep_dtype=False,
                  tokens=False):
@@ -219,10 +255,10 @@ class VLLMSyncBackend(VLLMBackend):
         schedules together."""
         from vllm import SamplingParams
 
-        record_engine_stats(model.vllm_entrypoint.generate(
+        model.vllm_entrypoint.generate(
             prompts_of(units),
             SamplingParams(temperature=0.0, top_p=1, max_tokens=new_tokens, min_tokens=new_tokens),
-            use_tqdm=False))
+            use_tqdm=False)
 
     def last(self, t):
         return t[-1:, :]                          # flat [tokens, vocab] -> [1, vocab]
@@ -236,6 +272,7 @@ class VLLMSyncBackend(VLLMBackend):
 
         import torch
 
+        self._remove_exports()
         with contextlib.suppress(Exception):
             model.vllm_entrypoint.shutdown()
         with contextlib.suppress(Exception):

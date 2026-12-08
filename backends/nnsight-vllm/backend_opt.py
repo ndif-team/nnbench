@@ -4,85 +4,108 @@ Same nnsight release and engine as `nnsight-vllm/default`, but each workload use
 0.8 documents as cheapest for repeated calls (docs/models/vllm-editing.md, vllm.md):
 
 - a block whose parameters are fixed per task is installed on the engine once with
-  `model.edit(name=...)` (or `async with model.edit(name=...)` on AsyncLLM) and every timed call
-  that intervenes is a plain request that selects it with `edits=[name]`, so the block is not
-  serialized per request (a call with nothing to write or read, such as steering at alpha 0,
-  selects none);
+  `model.edit(name=...)` and every timed call that intervenes is a plain request that selects it
+  with `edits=[name]`, so the block is not serialized per request (a call with nothing to write
+  or read, such as steering at alpha 0, selects none);
 - a block that needs a per-call value (patching's clean activation) stays a trace, bound to the
   layer handles it touches rather than the root model, which would ship the whole envoy tree;
 - writes land in place, and readout reads only the last row.
 
 With `taps` in the engine options (`"auto"` derives them from the spec) the engine replays CUDA
 graphs and serves only those locations (vLLM's breakable graphs; vLLM 0.27 or newer): the
-`*/opt/taps` configs. `drive: async` (or `mode: opt_async`) runs the same realized edits on
-nnsight's `VLLM(mode="async")` AsyncLLM engine (`*/opt/taps/async`) for concurrent serving.
-The cells are in cells_opt.py, registered for `nnsight_opt` and `nnsight_opt_async`;
-backend.py hands `mode: opt` here.
+`*/opt/taps` configs. `mode: async-opt` runs the same cells on nnsight's AsyncLLM engine, one
+request per prompt, so concurrent and open-loop clients submit together. The cells are in
+cells_opt.py, registered for the `nnsight_opt` interface; backend.py hands both modes here.
+`vectorized: true` (the paper branch) has the cells install their blocks with
+`model.edit(vectorized=True)`: one worker per engine step runs the block for every request.
 """
 import contextlib
-import importlib.util
-import os
-import shutil
-import tempfile
 import threading
 
 from isb.backends.base import prompts_of
 from isb.backends.vllm_async import VLLMAsyncBackend, clock_engine
-from isb.backends.vllm_sync import VLLMSyncBackend
-from isb.perf.load import record_engine_stats
+from isb.backends.vllm_sync import VLLMSyncBackend, blocking_stats
 from isb.jobs.session import spec_taps
 from isb.runs import EngineConfig, RunConfig
 
 EDIT = "isb-cell"                       # the one installed edit's name; every request names it
 
 
-class _OptEditMixin:
-    """Shared taps loading and installed-edit tracking across sync and async opt backends."""
+class _InstalledEdits:
+    """The installed-edit state and plain requests both opt engines share. `_finish` completes what
+    the engine call returns (the sync engine's value itself, the async engine's awaitable) and
+    `_clear` takes one edit off the engine."""
+    name = "nnsight_opt"
+    attach = True                       # attach small token-wise nn.Module ops via model.attach
 
-    def _init_opt(self, taps=(), export_dir=None):
+    def _setup(self, taps, vectorized):
         self.taps = tuple(taps)
+        self.vectorized = vectorized    # cells install `model.edit(vectorized=True)` blocks
         self._edit = None               # (key, handle) of the edit installed on the engine
-        self._owns_export_dir = False
-        if export_dir == "auto":
-            root = os.environ.get("ISB_EXPORT_DIR") or None
-            export_dir = tempfile.mkdtemp(prefix="isb-nnsight-export-", dir=root)
-            self._owns_export_dir = True
-        self.export_dir = export_dir
+        self._attached = {}             # key -> attached Envoy on the currently loaded model
+        self._attach_lock = threading.Lock()
 
-    @property
-    def has_export_store(self) -> bool:
-        """True when an export directory is configured and this nnsight release provides
-        `nnsight.modeling.vllm.store` (worker-side O_DIRECT bulk export)."""
-        return bool(self.export_dir) and importlib.util.find_spec("nnsight.modeling.vllm.store") is not None
-
-    def _load_vllm(self, repo: str, *, mode: str):
-        from nnsight.modeling.vllm import VLLM
-
+    def _model_kwargs(self) -> dict:
         kw = self._engine_kwargs()
         if self.tensor_parallel_size > 1:
             kw["tensor_parallel_size"] = self.tensor_parallel_size
         if self.taps:
             kw["taps"] = list(self.taps)
-        if self.has_export_store:
-            kw["export_dir"] = self.export_dir
-        if mode == "async":
-            kw.setdefault("disable_log_stats", True)
-        return VLLM(repo, mode=mode, dispatch=True,
-                    gpu_memory_utilization=self.gpu_memory_utilization, **kw)
+        return kw
 
+    def ensure_attached(self, model, key, build_fn, *, rows="token"):
+        """Attach `build_fn()` once per loaded model under a fresh valid identifier name."""
+        envoy = self._attached.get(key)
+        if envoy is not None:
+            return envoy
+        with self._attach_lock:
+            envoy = self._attached.get(key)
+            if envoy is not None:
+                return envoy
+            name = f"isb_op_{len(self._attached)}"
+            envoy = model.attach(name, build_fn(), rows=rows)
+            self._attached[key] = envoy
+            return envoy
+
+    # -- installed edits: one at a time, keyed by the task's parameters -------------------------
     def edit_installed(self, key) -> bool:
         return self._edit is not None and self._edit[0] == key
 
     def remember_edit(self, key, handle) -> None:
+        if self._edit is not None:
+            # concurrent first calls each installed one; a second copy would run beside the first
+            self._clear(handle)
+            if self._edit[0] != key:
+                raise RuntimeError(f"an edit is already installed for {self._edit[0]!r}; "
+                                   f"refusing a second for {key!r}")
+            return
         self._edit = (key, handle)
 
-    @staticmethod
-    def _format_outputs(outputs, *, tokens: bool):
+    def clear_edit(self) -> None:
+        if self._edit is not None:
+            self._clear(self._edit[1])
+            self._edit = None
+
+    def run_edit(self, model, prompts, *, max_tokens=1, tokens=False):
+        """One plain request per prompt in one `generate` call, each running the installed edit,
+        or none when no edit is installed; returns each request's saves in prompt order, or with
+        `tokens` the ids each request generated, `[B, max_tokens]` (a plain `generate` returns
+        vLLM's request outputs, nnsight 0.8.1 and 0.8.2 `VLLM._generate`)."""
         import torch
 
+        outputs = self._finish(model.generate(
+            list(prompts), max_tokens=max_tokens, min_tokens=max_tokens, temperature=0.0, top_p=1,
+            edits=[EDIT] if self._edit else []))
         if tokens:
             return torch.tensor([list(output.outputs[0].token_ids) for output in outputs])
         return [output.saves for output in outputs]
+
+    def plain(self, model, units, *, new_tokens=1):
+        """The plain requests the trace configs send, with no edit installed: nnsight collects
+        every finished request's saves while any edit is installed, selected or not (nnsight
+        `NNsightLLMEngine.step`, `VLLM._generate_async`)."""
+        self.clear_edit()
+        super().plain(model, units, new_tokens=new_tokens)
 
     def reset_experiment(self, model) -> None:
         with contextlib.suppress(Exception):
@@ -92,151 +115,118 @@ class _OptEditMixin:
     def teardown(self, model) -> None:
         with contextlib.suppress(Exception):
             self.clear_edit()
-        if getattr(self, "_owns_export_dir", False) and getattr(self, "export_dir", None):
-            shutil.rmtree(self.export_dir, ignore_errors=True)
         super().teardown(model)
 
 
-class NnsightOptBackend(_OptEditMixin, VLLMSyncBackend):
-    name = "nnsight_opt"
-
-    def __init__(self, taps=(), export_dir=None, **kwargs):
+class NnsightOptBackend(_InstalledEdits, VLLMSyncBackend):
+    def __init__(self, taps=(), vectorized=False, **kwargs):
         super().__init__(**kwargs)
-        self._init_opt(taps, export_dir=export_dir)
+        self._setup(taps, vectorized)
 
     def load(self, repo: str):
-        return self._load_vllm(repo, mode="sync")
+        from nnsight.modeling.vllm import VLLM
 
-    def flush_exports(self, model) -> None:
-        """Wait for all worker-side store exports to reach disk (os.fsync completed)."""
-        model.export_flush()
-
-    def clear_edit(self) -> None:
-        if self._edit is not None:
-            _, handle = self._edit
-            self._edit = None
-            handle.clear()
+        self._attached = {}
+        return blocking_stats(VLLM(repo, mode="sync", dispatch=True, disable_log_stats=False,
+                                   gpu_memory_utilization=self.gpu_memory_utilization,
+                                   **self._model_kwargs()))
 
     def _finish(self, result):
-        record_engine_stats(result)     # the blocking engine's own token times, where it keeps them
-        return result
+        return result       # token times are reported where the engine returns (`blocking_stats`)
 
-    def run_edit(self, model, prompts, *, max_tokens=1, tokens=False):
-        """One plain request per prompt in one `generate` call, each running the installed edit,
-        or none when no edit is installed; returns each request's saves in prompt order, or with
-        `tokens` the ids each request generated, `[B, max_tokens]` (a plain `generate` returns
-        vLLM's request outputs, nnsight 0.8.1 and 0.8.2 `VLLM._generate`)."""
-        outputs = self._finish(model.generate(
-            list(prompts), max_tokens=max_tokens, min_tokens=max_tokens,
-            temperature=0.0, top_p=1, edits=[EDIT] if self._edit else []))
-        return self._format_outputs(outputs, tokens=tokens)
-
-    def plain(self, model, units, *, new_tokens=1):
-        """Plain requests with no edit selected (named edits run only when asked for)."""
-        self._finish(model.generate(
-            prompts_of(units), max_tokens=new_tokens, min_tokens=new_tokens,
-            temperature=0.0, top_p=1, edits=[]))
+    def _clear(self, handle) -> None:
+        handle.clear()
 
 
-class NnsightOptAsyncBackend(_OptEditMixin, VLLMAsyncBackend):
-    """Installed-edit + breakable-CUDA-graph backend on nnsight's `AsyncLLM` (`mode="async"`)."""
+class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
+    """The same cells on nnsight's `VLLM(mode="async")`: each `generate` is one AsyncLLM request
+    per prompt, driven on the persistent event loop, so concurrent clients share the engine."""
 
-    name = "nnsight_opt_async"
-    concurrent_requests = True
-
-    def __init__(self, taps=(), export_dir=None, **kwargs):
+    def __init__(self, taps=(), vectorized=False, **kwargs):
         super().__init__(**kwargs)
-        self._init_opt(taps, export_dir=export_dir)
-        self.edit_lock = threading.RLock()
-
-    def flush_exports(self, model) -> None:
-        """Wait for all worker-side store exports on AsyncLLM to reach disk."""
-        async def _flush():
-            if hasattr(model, "aexport_flush"):
-                await model.aexport_flush()
-            else:
-                await model.vllm_entrypoint.collective_rpc("nnsight_export_flush")
-
-        self._run_coro(_flush())
+        self._setup(taps, vectorized)
 
     def __getstate__(self):
         state = super().__getstate__()
-        state["_edit"] = None
-        state["edit_lock"] = None
+        state["_edit"] = None           # the handle's install closures stay with the client
+        state["_attached"] = {}
+        state["_attach_lock"] = None
         return state
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._attach_lock is None:
+            self._attach_lock = threading.Lock()
+
     def load(self, repo: str):
-        return clock_engine(self._load_vllm(repo, mode="async"))
+        from nnsight.modeling.vllm import VLLM
 
-    def clear_edit(self) -> None:
-        with self.edit_lock:
-            if self._edit is not None:
-                _, handle = self._edit
-                self._edit = None
-                self._run_coro(handle.aclear())
+        self._attached = {}
+        model = clock_engine(VLLM(repo, mode="async", dispatch=True, disable_log_stats=True,
+                                  gpu_memory_utilization=self.gpu_memory_utilization,
+                                  **self._model_kwargs()))
+        self._install_on_loop(model)
+        return model
 
-    def run_edit(self, model, prompts, *, max_tokens=1, tokens=False):
-        """Submit plain requests onto AsyncLLM selecting the installed edit (if any) on `self._loop`."""
-        from nnsight.intervention.errors import raise_deferred
+    def _install_on_loop(self, model) -> None:
+        """Make a cell's plain `with model.edit(...)` and `model.attach(...)` install as `async with`
+        and `await model.aattach(...)` do on the loop that drives the engine."""
+        edit, aattach, run = model.edit, model.aattach, self._run_coro
 
-        with self.edit_lock:
-            edits = [EDIT] if self._edit is not None else []
-        prompt_list = list(prompts)
+        def loop_edit(**kwargs):
+            tracer = edit(**kwargs)
+            handle = tracer._handle
 
-        async def _gen():
-            return await model.generate(
-                prompt_list,
-                max_tokens=max_tokens,
-                min_tokens=max_tokens,
-                temperature=0.0,
-                top_p=1,
-                edits=edits,
-            )
+            def loop_handle():
+                registration = handle()
 
-        outputs = self._run_coro(_gen())
-        for output in outputs:
-            raise_deferred(getattr(output, "nnsight_error", None))
-        return self._format_outputs(outputs, tokens=tokens)
+                def install(payload):
+                    run(registration.ainstall(payload))
 
-    def plain(self, model, units, *, new_tokens=1):
-        """Plain AsyncLLM requests with no edit selected."""
-        import uuid
+                def uninstall():
+                    run(registration.auninstall())
 
-        from vllm import SamplingParams
+                def check():
+                    # a vectorized edit's trial run, which the tracer's `__exit__` calls after
+                    # the install; `acheck` is read here, where only such an edit arrives
+                    run(registration.acheck())
 
-        params = SamplingParams(
-            temperature=0.0,
-            top_p=1,
-            max_tokens=new_tokens,
-            min_tokens=new_tokens,
-            extra_args={"nnsight_edits": []},
-        )
+                registration.install, registration.uninstall = install, uninstall
+                registration.check = check
+                return registration
 
-        async def one(prompt):
-            async for _ in model.vllm_entrypoint.generate(prompt, params, uuid.uuid4().hex):
-                pass
+            tracer._handle = loop_handle
+            return tracer
 
-        self._gather([one(p) for p in prompts_of(units)])
+        def loop_attach(name, module, rows=None):
+            return run(aattach(name, module, rows=rows))
+
+        model.edit = loop_edit
+        model.attach = loop_attach
+
+    def _finish(self, result):
+        return self._run_coro(result)
+
+    def _clear(self, handle) -> None:
+        handle.clear()                  # uninstall runs on the loop (`_install_on_loop`)
 
 
-def create(spec, params):
-    """The opt backend and its run record for the engine options `params` (mode removed)."""
-    from . import cells_opt  # noqa: F401  (registers the nnsight_opt and nnsight_opt_async cells)
+def create(spec, params, *, engine="sync"):
+    """The opt backend on nnsight's `engine` ("sync" or "async") and its run record for the engine
+    options `params` (mode removed)."""
+    from . import cells_opt  # noqa: F401  (registers the nnsight_opt cells)
 
-    drive = params.pop("drive", "sync")
-    if drive not in ("sync", "async"):
-        raise ValueError(f"opt drive must be sync or async, not {drive!r}")
     taps = params.pop("taps", ())
     if taps == "auto":
         taps = spec_taps(spec)
-    export_dir = params.pop("export_dir", None)
-    if export_dir is None and getattr(spec, "methodology", None) == "activation_harvest":
-        if importlib.util.find_spec("nnsight.modeling.vllm.store") is not None:
-            export_dir = "auto"
+    vectorized = params.pop("vectorized", False)
 
-    # nnsight builds LLM / AsyncLLM with enforce_eager=not taps (modeling/vllm/vllm.py).
-    mode = "nnsight-opt-async" if drive == "async" else "nnsight-opt"
-    cls = NnsightOptAsyncBackend if drive == "async" else NnsightOptBackend
+    # nnsight builds the engine with enforce_eager=not taps (modeling/vllm/vllm.py, _load_sync
+    # and _load_async).
+    mode = "nnsight-opt" if engine == "sync" else "nnsight-async-opt"
     run = RunConfig(EngineConfig("vllm", mode=mode, params={
         **params, "enforce_eager": not taps, "taps": list(taps)}))
-    return cls(taps=taps, export_dir=export_dir, **params), run
+    if vectorized:                      # recorded only when on: the other configs' records keep their keys
+        run.engine.params["vectorized"] = True
+    cls = NnsightOptBackend if engine == "sync" else NnsightAsyncOptBackend
+    return cls(taps=taps, vectorized=vectorized, **params), run
