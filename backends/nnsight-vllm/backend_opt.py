@@ -47,10 +47,17 @@ class _InstalledEdits:
 
     def __getstate__(self):
         # A trace cell's build closure captures `be.last`, so this backend travels inside the
-        # mediator; the lock is not picklable and the worker never attaches.
+        # mediator; the lock is not picklable and the worker never installs or attaches.
         state = dict(super().__getstate__())
+        state["_edit"] = None           # the handle's install closures stay with the client
+        state["_attached"] = {}
         state["_attach_lock"] = None
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._attach_lock is None:
+            self._attach_lock = threading.Lock()
 
     def _model_kwargs(self) -> dict:
         kw = self._engine_kwargs()
@@ -152,18 +159,6 @@ class NnsightAsyncOptBackend(_InstalledEdits, VLLMAsyncBackend):
     def __init__(self, taps=(), vectorized=False, **kwargs):
         super().__init__(**kwargs)
         self._setup(taps, vectorized)
-
-    def __getstate__(self):
-        state = super().__getstate__()
-        state["_edit"] = None           # the handle's install closures stay with the client
-        state["_attached"] = {}
-        state["_attach_lock"] = None
-        return state
-
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        if self._attach_lock is None:
-            self._attach_lock = threading.Lock()
 
     def load(self, repo: str):
         from nnsight.modeling.vllm import VLLM
