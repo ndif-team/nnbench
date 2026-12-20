@@ -161,13 +161,14 @@ def probe_readout(be, model, m, units, *, layer, operator="linear", width=2, dec
     from isb.methodologies.probe_readout import probe_readout_vllm, seeded_rows
     from isb.profiles import _resid
 
+    view = m.for_backend("vllm_sync")
+    # Resolved here: the trace cell would look it up by this backend's name, which the profiles do not list.
+    residual = residual if residual is not None else view.default_residual("vllm_sync")
     if not be.vectorized or operator in ("ema", "attention_pool"):
         if be.vectorized:
             be.clear_edit()             # a token-wise row's edit must not ride the trace's requests
         return probe_readout_vllm(be, model, m, units, layer=layer, operator=operator, width=width,
                                   decay=decay, heads=heads, values=values, residual=residual)
-    view = m.for_backend("vllm_sync")
-    residual = residual if residual is not None else view.default_residual("vllm_sync")
     record_resolved(residual=residual)
     blocks = view.blocks(model)
     index = layer % len(blocks)

@@ -45,6 +45,13 @@ class _InstalledEdits:
         self._attached = {}             # key -> attached Envoy on the currently loaded model
         self._attach_lock = threading.Lock()
 
+    def __getstate__(self):
+        # A trace cell's build closure captures `be.last`, so this backend travels inside the
+        # mediator; the lock is not picklable and the worker never attaches.
+        state = dict(super().__getstate__())
+        state["_attach_lock"] = None
+        return state
+
     def _model_kwargs(self) -> dict:
         kw = self._engine_kwargs()
         if self.tensor_parallel_size > 1:
